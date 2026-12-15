@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.5.6-sizhe.2
+
+sizhe233 加固版，基于上游 v1.5.6（插件代码与安全加固同 v1.5.6-sizhe.1）。
+
+### 发布工程
+
+- 将 fork 的 CI 发布矩阵收敛为生产实际部署的 `linux-amd64`（保留全部 `check.yml` 测试/lint 门禁、manylinux2014 构建、ELF `x86-64` 共享库校验与 `checksums.txt`），避免无关平台的 runner 队列阻塞发布；不改写已有 `v1.5.6-sizhe.1` tag。
+
 ## v1.5.6-sizhe.1
 
 sizhe233 加固版，基于上游 v1.5.6（包含 v1.4.16–v1.5.6 全部上游改进：CPA 8.1.21+ 协议协商、防重复扣费、共享额度计划、服务端额度查询、Codex 快速模式出站服务等级计费、图像/音频/缓存分级计价、Codex Fork/子 Agent 继承父会话凭证等）。
