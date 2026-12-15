@@ -23,10 +23,10 @@ type PriceRow struct {
 	Source             PriceSource `json:"source"`
 	InModels           bool        `json:"in_models"`
 	CustomPriceModelID string      `json:"custom_price_model_id,omitempty"`
+	Lab                ModelLab    `json:"lab,omitzero"`
 }
 
-// The browser supplies the current CPA model list for display only.
-// Display reads do not populate the call LRU.
+// Display reads never populate the call LRU.
 func (s *Store) ModelPriceRows(models []string, includeCustom bool) ([]PriceRow, error) {
 	var custom map[string]CustomPrice
 	var references *referencePriceManager
@@ -52,7 +52,7 @@ func (s *Store) ModelPriceRows(models []string, includeCustom bool) ([]PriceRow,
 	pricingState := &State{Prices: custom}
 	seen := make(map[string]bool, len(names))
 	rows := make([]PriceRow, 0, len(names))
-	missing := []string{}
+	modelIDs := make([]string, 0, len(names))
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		key := NormalizeModelID(name)
@@ -72,17 +72,30 @@ func (s *Store) ModelPriceRows(models []string, includeCustom bool) ([]PriceRow,
 		} else if rates, found := resolveBuiltinRates(billingModel); found {
 			row.Currency, row.PriceRates = USD, rates
 			row.Source = PriceSourceBuiltin
-		} else {
-			missing = append(missing, name)
 		}
 		rows = append(rows, row)
+		modelIDs = append(modelIDs, name)
 	}
-	matched, err := references.lookupModels(ctx, missing)
+	entries, err := references.lookupModels(ctx, modelIDs)
 	if err != nil {
 		return nil, err
 	}
+	var switched bool
+	var allowAudio bool
+	s.read(func(*State) {
+		switched = s.referencePrices.Load() != references
+		allowAudio = s.cfg.AllowAudioReferencePrices()
+	})
+	if switched {
+		return nil, fmt.Errorf("The reference price database changed; please retry")
+	}
 	for i := range rows {
-		if price, found := matched[rows[i].ModelID]; found {
+		modelEntries := entries[rows[i].ModelID]
+		rows[i].Lab = referenceLab(modelEntries)
+		if rows[i].Source != PriceSourceNone {
+			continue
+		}
+		if price, found := matchReferenceEntries(modelEntries); found && referencePriceRatesAllowed(price.PriceRates, allowAudio) {
 			rows[i].Currency, rows[i].PriceRates = USD, *price.PriceRates
 			rows[i].Source = PriceSourceReference
 		}
@@ -104,8 +117,7 @@ func (price CustomPrice) Validate() error {
 	return price.PriceRates.validate(modelID)
 }
 
-// Custom price changes publish only after the database write succeeds. A
-// price without a currency is in USD.
+// Custom prices publish only after the database write succeeds; a price without a currency is in USD.
 func (s *Store) UpsertPrice(price CustomPrice) (CustomPrice, error) {
 	price.ModelID = strings.TrimSpace(price.ModelID)
 	if price.Currency == "" {
@@ -152,6 +164,7 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 	var model string
 	var price Price
 	var references *referencePriceManager
+	var allowAudio bool
 	s.read(func(state *State) {
 		model = state.ResolveBillingModel(upstream, requested)
 		price = state.ResolveCustomPrice(model)
@@ -159,6 +172,7 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 			price = ResolveBuiltinPrice(model)
 		}
 		references = s.referencePrices.Load()
+		allowAudio = s.cfg.AllowAudioReferencePrices()
 	})
 	if price.Source != PriceSourceNone {
 		return price, model, nil
@@ -166,20 +180,22 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 	ctx, cancel := context.WithTimeout(context.Background(), referencePriceOperationTimeout)
 	defer cancel()
 	match, err := references.lookup(ctx, upstream, requested)
-	if err == nil && refresh && referencePricesNeedRefresh(match.metadata, match.found, s.Now()) {
-		_, refreshErr := references.refresh(ctx, s.Now, false, match.refreshSequence, match.found)
+	matched := match.found && referencePriceRatesAllowed(match.price.PriceRates, allowAudio)
+	if err == nil && refresh && referencePricesNeedRefresh(match.metadata, matched, s.Now()) {
+		_, refreshErr := references.refresh(ctx, s.Now, false, match.refreshSequence, matched)
 		if refreshErr == nil {
 			match, err = references.lookup(ctx, upstream, requested)
 		}
 		var storageErr *referencePriceStorageError
-		if !match.found && errors.As(refreshErr, &storageErr) {
+		if !matched && errors.As(refreshErr, &storageErr) {
 			err = refreshErr
 		}
 	}
-	// Recheck custom prices after reference I/O, including failed operations.
+	// Recheck custom prices and policy after reference I/O, including failed operations.
 	var switched bool
 	s.read(func(state *State) {
 		switched = s.referencePrices.Load() != references
+		allowAudio = s.cfg.AllowAudioReferencePrices()
 		model = state.ResolveBillingModel(upstream, requested)
 		price = state.ResolveCustomPrice(model)
 	})
@@ -195,14 +211,13 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 	if err != nil {
 		return price, model, err
 	}
-	if match.found {
+	if match.found && referencePriceRatesAllowed(match.price.PriceRates, allowAudio) {
 		price = match.price.resolve(PriceSourceReference, USD)
 	}
 	return price, model, nil
 }
 
-// ResolveCustomPrice uses only the client-visible billing model. A provider's
-// upstream model must not select a different custom price during usage billing.
+// An upstream model must not select a different custom price than the client-visible model.
 func (s *State) ResolveCustomPrice(billingModel string) Price {
 	if price, ok := s.Prices[NormalizeModelID(billingModel)]; ok {
 		return price.PriceRates.resolve(PriceSourceCustom, price.Currency)
@@ -210,9 +225,7 @@ func (s *State) ResolveCustomPrice(billingModel string) Price {
 	return Price{Source: PriceSourceNone}
 }
 
-// ResolveBillingModel returns the stable client-visible model used for pricing
-// and aggregation. A trailing CPA thinking suffix is a request option unless an
-// existing custom price includes it in the model ID.
+// A trailing CPA thinking suffix is a request option unless a custom price includes it in the model ID.
 func (s *State) ResolveBillingModel(upstreamModel, routeModel string) string {
 	upstreamModel = ModelWithoutThinkingSuffix(upstreamModel)
 	routeModel = strings.TrimSpace(routeModel)
@@ -236,8 +249,6 @@ func (s *State) ResolveBillingModel(upstreamModel, routeModel string) string {
 	return base
 }
 
-// ModelWithoutThinkingSuffix removes the trailing CPA request option, preserving
-// the model spelling and routing prefix.
 func ModelWithoutThinkingSuffix(model string) string {
 	model = strings.TrimSpace(model)
 	if open := strings.LastIndex(model, "("); open >= 0 && strings.HasSuffix(model, ")") {

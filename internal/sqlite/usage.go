@@ -55,14 +55,11 @@ func authIndexFilter(authIndexes []string) (string, []any) {
 
 func placeholders(count int) string { return strings.TrimSuffix(strings.Repeat("?,", count), ",") }
 
-// usdSumSQL sums an amount column of request events r in USD.
 func usdSumSQL(column string, rate billing.ExchangeRate) string {
 	return "sum(CASE r.currency WHEN '" + string(billing.CNY) + "' THEN r." + column + " / " +
 		strconv.FormatFloat(float64(rate), 'g', -1, 64) + " ELSE r." + column + " END)"
 }
 
-// costCurrenciesSQL reads into costCurrencies whether request events r cost
-// anything in USD and in CNY.
 const costCurrenciesSQL = "coalesce(max(r.total_cost != 0 AND r.currency != '" + string(billing.CNY) + "'), 0), " +
 	"coalesce(max(r.total_cost != 0 AND r.currency = '" + string(billing.CNY) + "'), 0)"
 
@@ -82,8 +79,6 @@ func (c costCurrencies) chargedIn() billing.Currency {
 	return ""
 }
 
-// usageFilter selects the requests r of a usage query; a non-empty scope
-// limits them to one API key's.
 func usageFilter(scope string, query billing.UsageQuery) (string, []any) {
 	where := "r.at >= ? AND r.at < ?"
 	args := []any{nanos(query.From), nanos(query.To)}
@@ -99,7 +94,7 @@ func usageFilter(scope string, query billing.UsageQuery) (string, []any) {
 	for _, filter := range []struct {
 		expression string
 		values     []string
-	}{{"r.scope", query.KeyScopes}, {eventModelSQL, query.Models}, {"(" + requestEventSourceName + ")", query.Sources}} {
+	}{{"r.scope", query.KeyScopes}, {eventModelSQL, query.Models}, {"(" + requestEventCredentialName + ")", query.Credentials}} {
 		if len(filter.values) > 0 {
 			where += " AND " + filter.expression + " IN (" + placeholders(len(filter.values)) + ")"
 			for _, value := range filter.values {
@@ -138,7 +133,6 @@ func (d *DB) UsageTotal(scope string, query billing.UsageQuery, rate billing.Exc
 	return usage, nil
 }
 
-// UsageByModel lists the most tokens first. InputTokens include cached ones.
 func (d *DB) UsageByModel(scope string, query billing.UsageQuery, rate billing.ExchangeRate) ([]billing.ModelUsage, error) {
 	where, args := usageFilter(scope, query)
 	rows, err := d.db.Query(`SELECT `+eventModelSQL+` AS model, count(*),
@@ -167,23 +161,23 @@ func (d *DB) UsageByModel(scope string, query billing.UsageQuery, rate billing.E
 	return models, nil
 }
 
-func (d *DB) UsageSources(scope string, query billing.UsageQuery) ([]string, error) {
+func (d *DB) UsageCredentials(scope string, query billing.UsageQuery) ([]string, error) {
 	where, args := usageFilter(scope, query)
-	rows, err := d.db.Query(`SELECT DISTINCT `+requestEventSourceName+` FROM request_events r WHERE `+where, args...)
+	rows, err := d.db.Query(`SELECT DISTINCT `+requestEventCredentialName+` FROM request_events r WHERE `+where, args...)
 	if err != nil {
-		return nil, fmt.Errorf("Read usage sources: %w", err)
+		return nil, fmt.Errorf("Read usage credentials: %w", err)
 	}
 	defer rows.Close()
-	var sources []string
+	var credentials []string
 	for rows.Next() {
-		var source string
-		if err := rows.Scan(&source); err != nil {
-			return nil, fmt.Errorf("Read usage sources: %w", err)
+		var credential string
+		if err := rows.Scan(&credential); err != nil {
+			return nil, fmt.Errorf("Read usage credentials: %w", err)
 		}
-		sources = append(sources, source)
+		credentials = append(credentials, credential)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("Read usage sources: %w", err)
+		return nil, fmt.Errorf("Read usage credentials: %w", err)
 	}
-	return sources, nil
+	return credentials, nil
 }

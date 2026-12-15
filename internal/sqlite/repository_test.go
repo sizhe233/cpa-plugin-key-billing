@@ -107,7 +107,7 @@ func TestRepositoryRoundTrip(t *testing.T) {
 				t.Fatalf("state = %+v, want %+v", loaded.State, state)
 			}
 			errors, err := reopened.RequestErrors(billing.RequestErrorQuery{Limit: 10}, time.Time{})
-			if err != nil || len(errors.Entries) != 1 || errors.Entries[0].StatusCode != 429 || errors.Entries[0].Source != "codex · ops@example.com" {
+			if err != nil || len(errors.Entries) != 1 || errors.Entries[0].StatusCode != 429 || errors.Entries[0].Credential != "codex · ops@example.com" {
 				t.Fatalf("request errors = %+v, err = %v", errors.Entries, err)
 			}
 			mustSave(t, reopened, loaded.State, billing.Changes{AllKeys: true, Routes: true})
@@ -164,7 +164,7 @@ func TestFreshSchemaVersionAndTables(t *testing.T) {
 		"api_keys": true, "routes": true, "plans": true,
 		"prices": true, "request_events": true, "config_credentials": true,
 		"request_errors": true, "plugin_logs": true, "reference_prices_metadata": true, "reference_prices": true,
-		"quota_reports": true, "quota_report_windows": true,
+		"quota_reports": true, "quota_report_windows": true, "quota_queries": true, "credential_test_models": true,
 	}
 	rows, err := database.db.Query(`SELECT name FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
@@ -212,6 +212,7 @@ func TestQuotaConfigurationExtendsExistingJSON(t *testing.T) {
 	const tokenLimit = int64(1<<53 - 1)
 	path := filepath.Join(t.TempDir(), "state.db")
 	database := openDatabase(t, path)
+	dropTokenDetailColumns(t, database.db)
 	// Load the original JSON without counter or schedule extensions.
 	if _, err := database.db.Exec(`INSERT INTO plans (position, id, name, windows_json)
 		VALUES (0, 'p', '团队', '[{"id":"w","name":"额度","period_seconds":3600,"amount":10}]')`); err != nil {
@@ -221,6 +222,15 @@ func TestQuotaConfigurationExtendsExistingJSON(t *testing.T) {
 		`{"w":{"plan_id":"p","start_at":"2026-09-08T12:00:00Z","end_at":"2026-09-08T13:00:00Z","spent_usd":3.5}}`, `{}`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.db.Exec(`ALTER TABLE plans DROP COLUMN shared_quota;
+        ALTER TABLE plans DROP COLUMN cycles_json; DROP TABLE quota_queries; DROP TABLE credential_test_models;
+        ALTER TABLE request_events DROP COLUMN effective_service_tier; PRAGMA user_version=24;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database = openDatabase(t, path)
 	state := mustLoad(t, database).State
 	cycle := state.Keys["dummy-scope"].Cycles["w"]
 	start := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
@@ -239,7 +249,13 @@ func TestQuotaConfigurationExtendsExistingJSON(t *testing.T) {
 	}
 	cycle.UsageSince = start.Add(30 * time.Minute)
 	state.Keys["dummy-scope"].Cycles["w"] = cycle
+	state.Plans[0].SharedQuota = true
+	state.Plans[0].Cycles = billing.QuotaCycles{"w": cycle}
 	mustSave(t, database, state, billing.Changes{Plans: true, AllKeys: true})
+	cycle.UsedRequests++
+	state.Plans[0].Cycles["w"] = cycle
+	mustSave(t, database, state, billing.Changes{PlanCycles: []string{"p"}})
+
 	var version int
 	if err := database.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema changed: %d, %v", version, err)

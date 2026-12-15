@@ -70,12 +70,10 @@ func readPrices(t *testing.T, app *App, models ...string) []billing.PriceRow {
 func TestManagementListsDeferCredentialDiscovery(t *testing.T) {
 	app := newConfiguredApp(t)
 	calls := 0
-	app.SetHostCaller(func(method string, _ any) (json.RawMessage, error) {
+	host := hostDirectoryCaller("[]", "[]")
+	app.SetHostCaller(func(method string, payload any) (json.RawMessage, error) {
 		calls++
-		if method != hostAuthList {
-			t.Fatalf("unexpected host call %s", method)
-		}
-		return json.RawMessage(`{"files":[]}`), nil
+		return host(method, payload)
 	})
 	for _, path := range []string{routeKeys, routePlans, routeRoutes} {
 		callOK(t, app, http.MethodGet, path, nil, nil, http.StatusOK, nil)
@@ -84,7 +82,7 @@ func TestManagementListsDeferCredentialDiscovery(t *testing.T) {
 		t.Fatalf("table reads discovered credentials %d times", calls)
 	}
 	callOK(t, app, http.MethodGet, routeCredentials, nil, nil, http.StatusOK, nil)
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("credential options made %d host calls", calls)
 	}
 }
@@ -174,8 +172,9 @@ func TestPlansCRUDThroughTheManagementAPI(t *testing.T) {
 }
 
 func TestKeyResetAcceptsScopeList(t *testing.T) {
-	for _, unified := range []bool{false, true} {
-		t.Run(fmt.Sprint(unified), func(t *testing.T) {
+	for _, mode := range []string{"independent", "unified", "shared"} {
+		unified := mode != "independent"
+		t.Run(mode, func(t *testing.T) {
 			app := newConfiguredApp(t)
 			anchor := time.Time{}
 			if unified {
@@ -186,7 +185,7 @@ func TestKeyResetAcceptsScopeList(t *testing.T) {
 			callOK(t, app, http.MethodPost, routeKeysSync, nil,
 				map[string]any{"keys": keys}, http.StatusOK, nil)
 			callOK(t, app, http.MethodPost, routePlans, nil, map[string]any{
-				"id": "daily", "windows": []billing.QuotaWindow{{Name: "额度", Amount: 10, PeriodSeconds: 86400, CycleAnchorAt: anchor}},
+				"id": "daily", "shared_quota": mode == "shared", "windows": []billing.QuotaWindow{{Name: "额度", Amount: 10, PeriodSeconds: 86400, CycleAnchorAt: anchor}},
 				"scopes": scopes,
 			}, http.StatusCreated, nil)
 			for _, scope := range scopes {
@@ -195,8 +194,12 @@ func TestKeyResetAcceptsScopeList(t *testing.T) {
 				}
 			}
 
+			resetScopes := scopes
+			if mode == "shared" {
+				resetScopes = scopes[:1]
+			}
 			var result billing.ResetResult
-			callOK(t, app, http.MethodPost, routeKeysReset, nil, billing.ResetRequest{Mode: "all", Scopes: scopes}, http.StatusOK, &result)
+			callOK(t, app, http.MethodPost, routeKeysReset, nil, billing.ResetRequest{Mode: "all", Scopes: resetScopes}, http.StatusOK, &result)
 			if result.Keys != 2 {
 				t.Fatalf("reset = %d, want 2", result.Keys)
 			}
@@ -206,7 +209,22 @@ func TestKeyResetAcceptsScopeList(t *testing.T) {
 					t.Fatalf("reset changed schedule for %q: %+v", scope, byScope[scope])
 				}
 			}
-
+			if mode == "shared" {
+				app.store.Authorize(scopes[0], time.Now())
+				var response struct {
+					View struct {
+						Plans []billing.PlanView `json:"plans"`
+						Keys  []billing.KeyView  `json:"keys"`
+					} `json:"view"`
+				}
+				callOK(t, app, http.MethodPost, routePlansReset, url.Values{"view": {"1"}},
+					map[string]any{"data": map[string]any{"id": "daily"}}, http.StatusOK, &response)
+				if len(response.View.Plans) != 1 || response.View.Plans[0].Quota == nil || !response.View.Plans[0].Quota.SharedQuota || len(response.View.Keys) != 2 {
+					t.Fatalf("reset mutation view = %+v", response)
+				}
+			} else if resp := callManagement(t, app, http.MethodPost, routePlansReset, nil, map[string]any{"id": "daily"}); resp.StatusCode != http.StatusBadRequest {
+				t.Fatal("per-key plan accepted pool reset")
+			}
 		})
 	}
 }
@@ -276,8 +294,6 @@ func TestManagementErrorsMapToStatusCodes(t *testing.T) {
 	}
 }
 
-// The plaintext keys the panel pushes are hashed into caller scopes and
-// dropped; what comes back must name them by mask alone, in the pushed order.
 func TestSyncKeysStoresMaskedKeysInConfigOrder(t *testing.T) {
 	app := newConfiguredApp(t)
 	alpha, beta := "sk-alpha-000000001", "sk-beta-0000000002"
@@ -307,7 +323,6 @@ func TestSyncKeysStoresMaskedKeysInConfigOrder(t *testing.T) {
 		}
 	}
 
-	// Clearing the synchronized list requires allow_empty.
 	if resp := callManagement(t, app, http.MethodPost, routeKeysSync, nil, map[string]any{"keys": []string{}}); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400 (body=%s)", resp.StatusCode, resp.Body)
 	}
@@ -332,10 +347,9 @@ func TestManagementAnalysisOmitsTheSelectedKeyWindow(t *testing.T) {
 		view.UsageDistribution.Models[0].Requests != 1 {
 		t.Fatalf("analysis = %+v", view)
 	}
-	// A row's breakdown stays within the selected key, whose window has no key rows.
 	var breakdown struct{ Models []billing.ModelUsage }
-	callOK(t, app, http.MethodGet, routeUsageModels, url.Values{"api_key": selected["api_key"], "dimension": {"sources"},
-		"value": {view.UsageDistribution.Sources[0].Filter}}, nil, http.StatusOK, &breakdown)
+	callOK(t, app, http.MethodGet, routeUsageModels, url.Values{"api_key": selected["api_key"], "dimension": {"credentials"},
+		"value": {view.UsageDistribution.Credentials[0].Filter}}, nil, http.StatusOK, &breakdown)
 	if len(breakdown.Models) != 1 || breakdown.Models[0].Requests != 1 {
 		t.Fatalf("source breakdown = %+v", breakdown)
 	}
@@ -455,12 +469,8 @@ func TestRouteMutationRefreshesInventoryAndNeverReturnsRawCredentialID(t *testin
 		t.Run(field, func(t *testing.T) {
 			app := newConfiguredApp(t)
 			const rawID = "raw-upstream-auth-secret"
-			app.SetHostCaller(func(method string, _ any) (json.RawMessage, error) {
-				if method != hostAuthList {
-					t.Fatalf("host method=%q", method)
-				}
-				return json.RawMessage(`{"files":[{"id":"raw-upstream-auth-secret","provider":"codex","source":"file","path":"/auth/codex.json","name":"codex.json"}]}`), nil
-			})
+			app.SetHostCaller(hostDirectoryCaller(`[{"id":"raw-upstream-auth-secret","provider":"codex"}]`,
+				`[{"id":"raw-upstream-auth-secret","provider":"codex","path":"/auth/codex.json","name":"codex.json"}]`))
 			ref := billing.CredentialFingerprint(rawID)
 			response := callManagement(t, app, http.MethodPost, routeRoutes, nil, map[string]any{
 				"name": "Exact credential",

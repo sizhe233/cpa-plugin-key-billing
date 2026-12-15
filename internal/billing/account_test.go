@@ -1,8 +1,10 @@
 package billing
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -65,6 +67,193 @@ func TestRecordUsageSeparatesNormalAndErrorEvents(t *testing.T) {
 	}
 	if logs := mustPluginLogs(t, store); len(logs) != 0 {
 		t.Fatalf("usage events leaked into plugin logs: %+v", logs)
+	}
+}
+
+func newRedeliveryStore(t *testing.T, now time.Time) (*Store, *memoryRepository) {
+	store, repo := newAccountStoreWithRepository(t, now)
+	store.ReplaceAll(func(state *State) {
+		state.Plans = []Plan{{ID: "p", Currency: USD, Windows: []QuotaWindow{{ID: "w", Name: "额度", Amount: 5, PeriodSeconds: 3600}}}}
+		state.Keys["scope-a"] = &KeyState{PlanID: "p"}
+	})
+	store.Authorize("scope-a", now)
+	return store, repo
+}
+
+func executionEvent(scope, requestID string, at time.Time) UsageEvent {
+	event := subsetEvent(scope, at)
+	event.Execution = ExecutionMetadata{RequestID: requestID, TraceID: "trace", SelectionID: "selection"}
+	return event
+}
+
+func assertCharged(t *testing.T, store *Store, events int, spent float64, requests int64) {
+	t.Helper()
+	if entries := mustRequestEvents(t, store, RequestEventQuery{}).Entries; len(entries) != events {
+		t.Fatalf("request events = %d, want %d", len(entries), events)
+	}
+	store.Read(func(state *State) {
+		cycle := state.Keys["scope-a"].Cycles["w"]
+		assertClose(t, "cycle spending", cycle.Spending.USD, spent)
+		if int64(cycle.UsedRequests) != requests {
+			t.Fatalf("cycle requests = %d, want %d", cycle.UsedRequests, requests)
+		}
+	})
+}
+
+func TestRedeliveredExecutionKeepsTheFirstRecord(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	success := func(store *Store) error { return store.RecordUsage(executionEvent("scope-a", " execution ", now)) }
+	failure := func(store *Store) error {
+		return store.RecordUsageError(executionEvent("scope-a", "execution", now), RequestError{StatusCode: 502})
+	}
+	zero := func(store *Store) error {
+		event := executionEvent("scope-a", "execution", now)
+		event.Breakdown = TokenBreakdown{}
+		return store.RecordUsage(event)
+	}
+	for _, test := range []struct {
+		name       string
+		deliveries []func(*Store) error
+		failed     bool
+		spent      float64
+		requests   int64
+	}{
+		{"success first", []func(*Store) error{success, success, failure, zero}, false, wantSubsetCost, 1},
+		{"failure first", []func(*Store) error{failure, success, failure, zero}, true, wantSubsetCost, 0},
+		{"zero usage first", []func(*Store) error{zero, success, failure}, false, 0, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, _ := newRedeliveryStore(t, now)
+			for _, deliver := range test.deliveries {
+				if err := deliver(store); err != nil {
+					t.Fatal(err)
+				}
+				assertCharged(t, store, 1, test.spent, test.requests)
+			}
+			if entry := mustRequestEvents(t, store, RequestEventQuery{}).Entries[0]; entry.Failed != test.failed {
+				t.Fatalf("a redelivery replaced the first record: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestConcurrentRedeliveryChargesOnce(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	store, _ := newRedeliveryStore(t, now)
+	var group sync.WaitGroup
+	for range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if err := store.RecordUsage(executionEvent("scope-a", "execution", now)); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	group.Wait()
+	assertCharged(t, store, 1, wantSubsetCost, 1)
+}
+
+func TestDistinctExecutionsAreAllCharged(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	store, repo := newRedeliveryStore(t, now)
+	for _, id := range []string{"first", "second"} { // One trace may run several executions.
+		if err := store.RecordUsage(executionEvent("scope-a", id, now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordUsage(executionEvent("scope-b", "first", now)); err != nil {
+		t.Fatal(err)
+	}
+	assertCharged(t, store, 3, 2*wantSubsetCost, 2)
+
+	lookups := repo.lookups
+	for _, id := range []string{"", " "} {
+		if err := store.RecordUsage(executionEvent("scope-a", id, now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertCharged(t, store, 5, 4*wantSubsetCost, 4)
+	if repo.lookups != lookups {
+		t.Fatal("a record without an execution ID was looked up")
+	}
+}
+
+func TestRedeliveryAfterFailedSaveRetriesWithoutCharging(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	store, repo := newRedeliveryStore(t, now)
+	repo.fail = errors.New("disk full")
+	for range 2 {
+		if err := store.RecordUsage(executionEvent("scope-a", "success", now)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordUsageError(executionEvent("scope-a", "failure", now), RequestError{StatusCode: 502}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(store.dirty.NormalRequestEvents) != 1 || len(store.dirty.RequestErrorEvents) != 1 {
+		t.Fatalf("pending events = %+v", store.dirty)
+	}
+	repo.fail = nil
+	if err := store.RecordUsage(executionEvent("scope-a", "success", now)); err != nil {
+		t.Fatal(err)
+	}
+	if !store.dirty.empty() || len(repo.requestEvents) != 1 || len(repo.requestErrors) != 1 {
+		t.Fatal("the redelivery did not flush the pending events exactly once")
+	}
+	assertCharged(t, store, 2, 2*wantSubsetCost, 1)
+}
+
+func TestFailedExecutionLookupIsReportedWithoutCharging(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	store, repo := newRedeliveryStore(t, now)
+	repo.lookupFail = errors.New("disk I/O error")
+	if err := store.RecordUsage(executionEvent("scope-a", "execution", now)); !errors.Is(err, repo.lookupFail) {
+		t.Fatalf("RecordUsage error = %v", err)
+	}
+	assertCharged(t, store, 0, 0, 0)
+	repo.lookupFail = nil
+	if err := store.RecordUsage(executionEvent("scope-a", "execution", now)); err != nil {
+		t.Fatal(err)
+	}
+	assertCharged(t, store, 1, wantSubsetCost, 1)
+}
+
+func TestCodexFastModeFollowsOutboundTier(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	store := newAccountStore(t, now)
+	store.cfg.CodexFastModeBilling = true
+	store.ReplaceAll(func(state *State) {
+		price := state.Prices["gpt-5.5"]
+		price.ImageInputPer1M, price.ImageCacheReadPer1M, price.ImageOutputPer1M = floatPtr(3), floatPtr(.2), floatPtr(8)
+		state.Prices["gpt-5.5"] = price
+	})
+	for i, tiers := range []struct{ client, outbound string }{{"priority", ""}, {"auto", "priority"}} {
+		event := subsetEvent("scope-a", now.Add(time.Duration(i)*time.Minute))
+		event.Provider, event.AuthType = "codex", "oauth"
+		event.ServiceTier, event.EffectiveServiceTier = tiers.client, tiers.outbound
+		event.Breakdown.Detail = TokenDetail{
+			ImageInputTokens: int64Ptr(200), ImageCacheReadTokens: int64Ptr(100), ImageOutputTokens: int64Ptr(250),
+			CacheWrite5mTokens: int64Ptr(25), CacheWrite1hTokens: int64Ptr(75),
+		}
+		store.RecordUsage(event)
+	}
+	entries := mustRequestEvents(t, store, RequestEventQuery{}).Entries
+	if len(entries) != 2 || entries[0].Cost.Multiplier != CodexFastModeMultiplier || entries[1].Cost.Multiplier != 0 ||
+		*entries[0].EffectiveServiceTier != "priority" || *entries[1].EffectiveServiceTier != "" {
+		t.Fatalf("request events = %+v", entries)
+	}
+	fast, base := entries[0].Cost, entries[1].Cost
+	assertClose(t, "base total", base.Total, .00363125)
+	assertClose(t, "fast total", fast.Total, base.Total*2.5)
+	assertClose(t, "fast image input", fast.ImageInput, .0015)
+	assertClose(t, "fast cached image", fast.ImageCacheRead, .00005)
+	assertClose(t, "fast image output", fast.ImageOutput, .005)
+	assertClose(t, "fast 1h write", fast.CacheWrite1h, .000375)
+	if fast.AppliedImageInputPer1M != 7.5 || fast.AppliedImageCacheReadPer1M != .5 || fast.AppliedImageOutputPer1M != 20 ||
+		fast.AppliedCacheWrite1hPer1M != 5 || *fast.ImageInputTokens != 200 || *fast.ImageCacheReadTokens != 100 ||
+		*fast.ImageOutputTokens != 250 || *fast.CacheWrite1hTokens != 75 {
+		t.Fatalf("fast detail = %+v", fast)
 	}
 }
 
@@ -147,9 +336,10 @@ func TestUsageRequestTimesPreserveWindowAttribution(t *testing.T) {
 }
 
 func TestUsageAfterAdministrativeChange(t *testing.T) {
-	for _, unified := range []bool{false, true} {
+	for _, mode := range []string{"independent", "unified", "shared"} {
+		unified := mode != "independent"
 		for _, operation := range []string{"reset", "rebind", "schedule"} {
-			t.Run(fmt.Sprintf("%t/%s", unified, operation), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%s", mode, operation), func(t *testing.T) {
 				start := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 				now := start
 				store := newAccountStore(t, start)
@@ -161,6 +351,7 @@ func TestUsageAfterAdministrativeChange(t *testing.T) {
 					}
 					if unified {
 						for i := range state.Plans {
+							state.Plans[i].SharedQuota = mode == "shared"
 							w := &state.Plans[i].Windows[0]
 							w.CycleAnchorAt = start.Add(time.Duration(w.PeriodSeconds) * time.Second)
 						}
@@ -204,6 +395,12 @@ func TestUsageAfterAdministrativeChange(t *testing.T) {
 				cycle := store.state.Keys["scope-a"].Cycles["default"]
 				if cycle.Spending.USD != wantSubsetCost || cycle.UsedRequests != 1 || cycle.UsedTokens != 1500 {
 					t.Fatalf("new usage lost: %+v", cycle)
+				}
+				if mode == "shared" {
+					plan := store.state.FindPlan(store.state.Keys["scope-a"].PlanID)
+					if pool := plan.Cycles["default"]; pool.Spending != cycle.Spending || pool.UsedRequests != 1 || pool.UsedTokens != 1500 {
+						t.Fatalf("shared pool charged old usage: %+v", pool)
+					}
 				}
 				if len(mustRequestEvents(t, store, RequestEventQuery{}).Entries) != 4 {
 					t.Fatal("administrative change lost request history")

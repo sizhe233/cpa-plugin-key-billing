@@ -1,5 +1,3 @@
-// Data groups publish independently; saves replace their returned entries.
-// Each entry retains its last successful value when a read fails.
 function dataEntries(labels) {
   return Object.fromEntries(Object.entries(labels).map(([name, label]) => [name, { label, value: null, error: "", readAt: 0 }]));
 }
@@ -24,8 +22,6 @@ const resources = {
     currency: m("ui.exchange_rate")
   })
 };
-// Key metadata is shared by configuration, event queries, and analysis.
-// Their cached rows keep scope references; labels and previews live here once.
 const keyDirectory = {
   value: new Map(),
   revisions: new Map(),
@@ -45,7 +41,6 @@ const keyDirectory = {
       const previous = identities.get(scope);
       if (fallback && previous) return reference;
       if (revision >= (keyDirectory.revisions.get(scope) || 0)) {
-        // Analysis provides a display name; exact labels come from Key records.
         const identity = { label: fallback && (label === preview || label === scope) ? "" : label, preview };
         if (!fallback) keyDirectory.revisions.set(scope, revision);
         if (!previous || previous.label !== identity.label || previous.preview !== preview) {
@@ -75,8 +70,7 @@ const resourceGroups = {
 // These are also page dependencies, even when the editor is still closed.
 const EDITOR_RESOURCES = { plan: ["keys", "plans"], route: ["keys", "routes", "credentials", "models"] };
 
-// A query caches one explicit selection. Changing that selection or starting
-// a new session discards the result; elapsed time never invalidates it.
+// A query caches one selection until the selection or session changes; elapsed time never invalidates it.
 function createQuery(label, receive = (value) => value) {
   const query = {
     label,
@@ -107,7 +101,6 @@ function createQuery(label, receive = (value) => value) {
         .catch((error) => {
           if (query.request !== request) throw new StaleRequestError();
           if (error instanceof AuthError || error instanceof StaleRequestError) throw error;
-          // Ordinary read failures belong to the query's inline status.
           query.error = error.message || String(error);
           return query.value;
         })
@@ -139,7 +132,6 @@ const authFilesQueries = Object.fromEntries(
 );
 const aiProvidersQueries = Object.fromEntries(["admin", "account"].map((role) => [role, createQuery(m("ui.ai_providers"))]));
 const eventKeysQuery = createQuery(m("ui.event_api_key_filter"));
-const UNASSIGNED_KEY = "__unassigned__";
 
 const LIST_PAGE_SIZE = 50;
 
@@ -149,43 +141,42 @@ const PAGED_LIST_VIEWS = {
   events: {
     tab: "request-events",
     label: m("ui.request_events"),
-    scrollers: ["request-events-body", "account-request-events-body"],
+    scroller: "request-events-body",
     timed: true,
     keyed: true,
     endpoint: "/events",
-    filters: requestEventFilters,
+    query: requestEventQuery,
     render: renderRequestEvents
   },
   errors: {
     tab: "errors",
     label: m("ui.error_events"),
-    scrollers: ["errors-body", "account-errors-body"],
+    scroller: "errors-body",
     timed: true,
     keyed: true,
     endpoint: "/errors",
-    filters: errorEventFilters,
+    query: errorEventQuery,
     render: renderErrors
   },
   logs: {
     tab: "settings",
     label: m("ui.plugin_logs"),
-    scrollers: ["plugin-logs-body"],
+    scroller: "plugin-logs-body",
     endpoint: "/plugin-logs",
-    filters: () => ({ level: $("plugin-log-level").value }),
+    query: pluginLogQuery,
     render: renderPluginLogs
   }
 };
 
-// A selection separates its cache identity from the concrete time window.
-// Rolling ranges advance only when starting a fresh traversal.
+// Rolling ranges advance only when a fresh traversal starts.
 function pagedListSelection(kind, account) {
   const view = PAGED_LIST_VIEWS[kind];
-  const filters = view.filters(account);
+  const query = view.query(account);
   const range = view.timed ? selectedRange(account) : {};
   if (view.timed) range.to = new Date(Math.min(Date.now(), Date.parse(range.to))).toISOString();
   return {
-    key: JSON.stringify([view.timed ? sharedTimeRanges[account ? "account" : "admin"] : null, filters]),
-    params: { ...filters, ...range, limit: LIST_PAGE_SIZE }
+    key: JSON.stringify([view.timed ? sharedTimeRanges[account ? "account" : "admin"] : null, query]),
+    params: { ...query, ...range, limit: LIST_PAGE_SIZE }
   };
 }
 
@@ -205,8 +196,7 @@ async function fetchListPage(kind, account, params, previous = null) {
   return { page, params, cursor, previous, revision };
 }
 
-// createQuery calls this only after accepting the response. Stale reads
-// cannot publish Key metadata or append rows to a newer selection.
+// Called only for accepted responses, so stale reads cannot touch key metadata or a newer selection.
 function mergeListPage(kind, account, { page, params, cursor, previous, revision }) {
   const rows = PAGED_LIST_VIEWS[kind].keyed && !account ? keyDirectory.receive(page.entries, revision) : page.entries;
   return {
@@ -228,9 +218,8 @@ function createPagedList(kind, account) {
     append: false,
     rendered: null,
     get data() { return query.value?.page || null; },
-    get complete() { return !!query.value && !query.value.cursor; },
-    get scroller() { return $(view.scrollers[account ? 1 : 0]); },
-    active() { return currentRole === (account ? "account" : "admin") && activeTab(account) === view.tab; },
+    get scroller() { return $(view.scroller); },
+    active() { return currentRole === (account ? "account" : "admin") && currentTab === view.tab; },
     replace(page) {
       list.reset();
       query.key = pagedListSelection(kind, account).key;
@@ -247,8 +236,6 @@ function createPagedList(kind, account) {
       const previous = list.rendered;
       const identities = view.keyed && !account ? keyDirectory.value : null;
       const shape = JSON.stringify([options.headers || null, moneyDisplayKey()]);
-      // Appended pages retain the same entry objects. Rebuild when the identity
-      // metadata, table shape or displayed currency changes, or rows are no longer a prefix.
       const append =
         previous?.rows?.isConnected && previous.shape === shape && previous.identities === identities &&
         previous.items.length <= items.length &&
@@ -279,28 +266,34 @@ function createPagedList(kind, account) {
     renderEmpty() {
       if (list.data) return false;
       list.rendered = null;
-      const message = query.error ? m("ui.failed_to_load_value_value", { v0: view.label, v1: query.error }) : m("ui.loading");
       list.scroller.replaceChildren(
-        el(
-          "div",
-          { class: "empty" },
-          el("div", { text: message }),
-          query.error && !query.task
-            ? el("button", { class: "retry-button", onclick: () => guard(() => list.load(true)) }, m("ui.retry"))
-            : null
-        )
+        query.error
+          ? notice(
+              m("ui.failed_to_load_value_value", { v0: view.label, v1: query.error }),
+              "error",
+              !query.task && el("button", { type: "button", onclick: () => guard(() => list.load(true)) }, m("ui.retry"))
+            )
+          : el("div", { class: "empty", text: m("ui.loading") })
       );
       return true;
+    },
+    loadState() {
+      if (query.task)
+        return el("div", { class: "event-load-state", role: "status", text: list.append ? m("ui.loading_more") : m("ui.loading") });
+      if (!query.error) return null;
+      const retry = el("button", { type: "button", onclick: () => list.loadMore(true) }, m("ui.retry"));
+      return el(
+        "div",
+        { class: "event-load-state", role: "alert" },
+        notice(m("ui.failed_to_load_more", { v0: query.error }), "error", retry)
+      );
     },
     renderStatus() {
       const scroller = list.scroller;
       const top = scroller.scrollTop, left = scroller.scrollLeft;
-      const error = query.task ? "" : query.error;
-      let message = error ? m("ui.failed_to_load_value", { v0: error }) : "";
-      if (query.task) message = list.append ? m("ui.loading_more") : m("ui.loading");
+      const status = list.loadState();
       const previous = scroller.querySelector(":scope > .event-load-state");
-      if ((previous?.textContent || "") === message) return;
-      const status = message ? el("div", { class: "event-load-state", role: error ? "alert" : "status", text: message }) : null;
+      if ((previous?.textContent || "") === (status?.textContent || "")) return;
       if (status && previous) previous.replaceWith(status); else if (status) scroller.append(status); else previous?.remove();
       scroller.scrollTop = top;
       scroller.scrollLeft = left;
@@ -366,24 +359,6 @@ function saveViewPreference(role, name, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
 }
 
-function restoreChoice(role, id, fallback, allowMissing = false) {
-  const control = $(id);
-  let value = viewPreference(role, id, fallback);
-  if (control.type === "checkbox") {
-    control.checked = value;
-    return;
-  }
-  if (!Array.from(control.options).some((option) => option.value === value)) {
-    if (allowMissing && value) control.add(el("option", { value, text: value })); else value = fallback;
-  }
-  control.value = value;
-}
-
-function saveChoice(role, id) {
-  const control = $(id);
-  saveViewPreference(role, id, control.type === "checkbox" ? control.checked : control.value);
-}
-
 async function fetchAdminCollection(name) {
   const result = await plugin("GET", "/" + name);
   return result[name];
@@ -395,13 +370,11 @@ function editorData(kind) {
     const resource = resources.admin[name];
     if (resource.value === null) throw new UIError(resource.error || m("ui.value_has_not_loaded_yet", { v0: resource.label }));
   }
-  // Resources are replaced on reads and writes. Holding these values gives
-  // an editor stable options until it closes, including search and toggles.
+  // Editors keep these values until they close, even when resources are replaced.
   return Object.fromEntries(names.map((name) => [name, resources.admin[name].value]));
 }
 
-// Each write family has its own order. Configuration and pricing also
-// serialize their reads; clearing logs never waits for either family.
+// Configuration and pricing serialize their reads and writes; clearing logs waits for neither.
 const adminDataQueues = { configuration: Promise.resolve(), pricing: Promise.resolve(), logs: Promise.resolve() };
 function queueAdminData(group, operation) {
   const generation = sessionGeneration;
@@ -514,19 +487,20 @@ async function fetchModelPrices(models, account) {
 }
 
 async function fetchConfiguredAPIKeys() {
-  const result = await api("GET", "/v0/management/api-keys", null);
-  return result["api-keys"] || [];
+  const { payload } = await readManagement("config/access/api-keys", () => readLegacyList("api-keys"), { unset: [] });
+  if (!requireArray(payload, "API Key").every((key) => typeof key === "string"))
+    throw new UIError(m("ui.invalid_response_for_value", { v0: "API Key" }));
+  return payload;
 }
 
-// The plugin filters /v1/models by the key's routing rules; management lists every model.
+// The plugin's /v1/models applies the key's routing rules; management lists every model.
 async function fetchModels(account, key) {
   const headers = account ? {} : { "X-CPA-Key-Billing-Models": "all" };
   const result = await api("GET", "/v1/models", null, { key, headers, auxiliaryCredential: !account });
   const rows = result.data;
   const models = [...new Set(rows.map((row) => row.id))].sort(compareModelId);
   const previous = resources[account ? "account" : "admin"].models.value;
-  // The model list is the catalog's input. Preserve its identity when
-  // discovery returns the same IDs, even if their server order changed.
+  // Keep the previous array when the IDs are unchanged, even if reordered.
   return previous?.length === models.length && previous.every((model, index) => model === models[index]) ? previous : models;
 }
 
@@ -545,9 +519,6 @@ function dataGroupCached(account, group) {
   );
 }
 
-// Groups own complete loading flows, including their upstream inputs.
-// A catalog waits for its model source and records the list it priced;
-// a changed directory does not clear a hidden page's existing prices.
 function loadDataGroup(account, name, reload = false) {
   const role = account ? "account" : "admin";
   const group = resourceGroups[role][name];
@@ -592,7 +563,6 @@ function loadDataGroup(account, name, reload = false) {
       authFilesQueries.account.clear();
       for (const list of Object.values(pagedLists.account)) list.reset();
       resetAuthQuotaMemory(true);
-      persistAuthQuotaCache(true);
     }
   };
   const task = !account && ["configuration", "pricing"].includes(name) ? queueAdminData(name, load) : Promise.resolve().then(load);
@@ -605,113 +575,6 @@ function loadDataGroup(account, name, reload = false) {
   return group.task;
 }
 
-// A page owns both its displays and its editors. Loading and refresh use
-// their union; rendering uses only each display's own dependencies.
-function createPages(role) {
-  const account = role === "account";
-  const data = {
-    ...resources[role],
-    analysis: analysisQueries[role],
-    speed: speedQueries[role],
-    authFiles: authFilesQueries[role],
-    aiProviders: aiProvidersQueries[role],
-    eventKeys: eventKeysQuery,
-    keyDirectory,
-    ...Object.fromEntries(Object.entries(pagedLists[role]).map(([name, list]) => [name, list.query]))
-  };
-  const section = (names, render) => ({ sources: names.map((name) => data[name]), render, displayed: null });
-  const keyedSection = (names, render) => section(account ? names : [...names, "keyDirectory"], render);
-  const result = {
-    analysis: {
-      timeRange: true,
-      currency: true,
-      autoRefresh: true,
-      queries: [data.analysis, data.speed],
-      load: (reload) => loadAnalysis(account, reload),
-      renderStatus: () => renderAnalysis(account),
-      sections: []
-    },
-    "request-events": {
-      timeRange: true,
-      currency: true,
-      autoRefresh: true,
-      eventColumns: true,
-      cleanupEvents: !account,
-      exportEvents: true,
-      list: pagedLists[role].events,
-      sections: [keyedSection(["events"], () => renderRequestEvents(account))]
-    },
-    errors: {
-      timeRange: true,
-      autoRefresh: true,
-      exportEvents: true,
-      list: pagedLists[role].errors,
-      sections: [keyedSection(["errors"], () => renderErrors(account))]
-    },
-    "ai-providers": {
-      timeRange: true,
-      currency: true,
-      autoRefresh: true,
-      queries: [data.aiProviders],
-      load: (reload) => readAIProviders(account, reload),
-      sections: [section(["aiProviders"], () => renderAIProviders(account))]
-    },
-    "auth-files": {
-      timeRange: true,
-      currency: true,
-      autoRefresh: true,
-      queries: [data.authFiles],
-      load: (reload) => readAuthFiles(account, reload),
-      sections: [section(["authFiles"], () => renderAuthFiles(account))]
-    }
-  };
-  if (account) {
-    result.subscription = {
-      sections: [
-        section(["subscription"], renderAccountSubscription),
-        section(["models", "catalog", "routing", "profile"], renderAccountModels),
-        section(["routing"], renderAccountRouting)
-      ]
-    };
-  } else {
-    const keyFilter = keyedSection(["eventKeys"], renderEventKeys);
-    for (const tab of ["analysis", "request-events", "errors"]) result[tab].sections.unshift(keyFilter);
-    result.keys = { editors: ["route"], sections: [keyedSection(["keys", "plans", "routes", "credentials"], renderKeys)] };
-    result.settings = {
-      editors: ["plan", "route"],
-      list: pagedLists[role].logs,
-      sections: [
-        keyedSection(["plans", "keys"], renderPlans),
-        keyedSection(["routes", "keys", "credentials"], renderRoutes),
-        section(["catalog"], renderPriceTable),
-        section(["priceStatus", "catalog"], renderReferencePriceStatus),
-        section(["logs"], renderPluginLogs)
-      ]
-    };
-  }
-  for (const page of Object.values(result)) {
-    if (page.list) {
-      page.queries = [page.list.query];
-      page.load = page.list.load;
-      page.renderStatus = () => { if (page.list.data) page.list.renderStatus(); };
-    }
-    // Pages that show amounts load the exchange rate to convert them.
-    const rate = page.currency ? [data.currency] : [];
-    page.sources = [...new Set([...page.sections.flatMap((section) => section.sources), ...(page.queries || []), ...rate])];
-    for (const editor of page.editors || []) {
-      for (const name of EDITOR_RESOURCES[editor]) if (!page.sources.includes(data[name])) page.sources.push(data[name]);
-    }
-    if (page.sources.includes(data.catalog) && !page.sources.includes(data.models)) page.sources.push(data.models);
-    page.groups = Object.entries(resourceGroups[role]).filter(([, group]) => group.names.some((name) => page.sources.includes(data[name])))
-      .map(([name]) => name);
-    if (account) page.sources.unshift(data.profile);
-    page.task = null;
-  }
-  if (account) result["auth-files"].sections[0].sources.push(data.profile);
-  return result;
-}
-const pages = { admin: createPages("admin"), account: createPages("account") };
-
 function resetEventHistory() {
   eventKeysQuery.clear();
   for (const role of ["admin", "account"]) {
@@ -719,84 +582,4 @@ function resetEventHistory() {
     for (const query of [analysisQueries[role], speedQueries[role], authFilesQueries[role], aiProvidersQueries[role]]) query.clear();
     modelUsages[role].clear();
   }
-}
-
-function currentPage() { return currentRole ? pages[currentRole][activeTab(currentRole === "account")] : null; }
-
-// Cached navigation only paints changed sections. A refresh retains the
-// existing DOM until new data arrives; hidden pages are painted on entry.
-function renderPage() {
-  const page = currentPage();
-  if (!page) return;
-  const account = currentRole === "account";
-  updateRefreshControls();
-  renderDisplayCurrency();
-  renderDataNotice();
-  if (account && !renderAccountProfile()) return;
-  for (const section of page.sections) {
-    const values = [
-      locale(),
-      moneyDisplayKey(),
-      ...section.sources.flatMap((source) => [source.value, source.value === null ? source.error : ""])
-    ];
-    if (section.displayed?.every((value, index) => value === values[index])) continue;
-    if (section.render() !== false) section.displayed = values;
-  }
-  page.renderStatus?.();
-}
-
-function loadPage(account, { reload = false } = {}) {
-  const role = account ? "account" : "admin";
-  const page = pages[role][activeTab(account)];
-  const generation = sessionGeneration;
-  const task = (async () => {
-    if (account) await loadDataGroup(true, "profile", reload);
-    if (generation !== sessionGeneration || currentPage() !== page) return;
-    const tasks = [];
-    if (!account || resources.account.profile.value?.tracked) {
-      tasks.push(...page.groups.map((name) => loadDataGroup(account, name, reload)));
-      if (page.sources.includes(eventKeysQuery)) tasks.push(readEventKeys(reload));
-      if (page.load) tasks.push(page.load(reload));
-    }
-    renderPage();
-    try { await settleLoads(tasks); } catch (error) {
-      // Hidden pages keep their errors for the next visit. Only an
-      // authentication failure concerns the whole session.
-      if (currentPage() === page || error instanceof AuthError) throw error;
-    }
-  })().finally(() => {
-    if (generation !== sessionGeneration) return;
-    if (page.task === task) page.task = null;
-    renderPage();
-  });
-  page.task = task;
-  renderPage();
-  return task;
-}
-
-function renderDataNotice() {
-  const page = currentPage();
-  if (!page) return;
-  const account = currentRole === "account";
-  // Paged lists display their own loading and error states.
-  const listQuery = page.list?.query;
-  const visible = page.sources.filter((source) => source !== listQuery);
-  const errors = visible.filter((source) => source.error).map((source) =>
-    m("ui.resource_error", {
-      v0: source.label,
-      v1: source.error,
-      v2: source.value !== null ? m("ui.showing_the_last_successful_data") : ""
-    })
-  );
-  if (!account && page.groups.includes("configuration")) errors.push(...resourceGroups.admin.configuration.syncErrors);
-  const target = $(account ? "account-data-status" : "admin-data-status");
-  target.classList.toggle("show", !!errors.length);
-  target.replaceChildren(
-    ...(errors.length
-      ? [
-          el("div", { text: errors.join("；") }),
-          el("button", { class: "retry-button", disabled: !!page.task, onclick: refreshPage }, page.task ? m("ui.retrying") : m("ui.retry"))
-        ]
-      : [])
-  );
 }

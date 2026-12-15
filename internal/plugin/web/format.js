@@ -16,22 +16,45 @@ function money(value, currency, fixedDigits) {
   return symbol + amount.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-function moneyChoice() {
-  const account = currentRole === "account";
-  return {
-    selected: $((account ? "account-" : "") + "display-currency").value,
-    rate: resources[account ? "account" : "admin"].currency.value?.cny_per_usd
-  };
+const IMAGE_RATE_FIELDS = {
+  input_per_1m: "image_input_per_1m",
+  cache_read_per_1m: "image_cache_read_per_1m",
+  output_per_1m: "image_output_per_1m"
+};
+
+const AUDIO_RATE_FIELDS = {
+  input_per_1m: "audio_input_per_1m",
+  cache_read_per_1m: "audio_cache_read_per_1m",
+  output_per_1m: "audio_output_per_1m"
+};
+
+const MODALITY_RATE_FIELDS = [["image", IMAGE_RATE_FIELDS], ["audio", AUDIO_RATE_FIELDS]];
+
+function pricesModalitySeparately(row, fields) { return Object.values(fields).some((field) => row[field] != null); }
+
+function priceValue(value, currency) { return value == null ? el("span", { class: "muted", text: "—" }) : money(value, currency); }
+
+function priceRateValue(row, field, value = row[field]) {
+  const text = priceValue(value, row.currency);
+  const modalities = MODALITY_RATE_FIELDS.filter(([, fields]) => fields[field] && pricesModalitySeparately(row, fields));
+  if (!modalities.length) return text;
+  return modalityParts([
+    ["text", text],
+    ...modalities.map(([modality, fields]) => [modality, row[fields[field]] == null ? null : priceValue(row[fields[field]], row.currency)])
+  ]);
 }
 
-// Renders compare this key to know when displayed amounts change.
+function moneyChoice() {
+  const role = currentRole === "account" ? "account" : "admin";
+  return { selected: displaySettings[role].currency, rate: resources[role].currency.value?.cny_per_usd };
+}
+
 function moneyDisplayKey() {
   const { selected, rate } = moneyChoice();
   return selected + ":" + (rate || "");
 }
 
-// Amounts show in the selected currency, or under Auto in the one they were
-// charged in, and in USD for a mix. Converting waits for the rate.
+// Auto shows the charged currency, or USD for a mix; conversion waits for the rate.
 function displayMoney(amount, from, chargedIn, fixedDigits) {
   const { selected, rate } = moneyChoice();
   const target = selected === "auto" ? (chargedIn === "CNY" ? "CNY" : "USD") : selected;
@@ -40,21 +63,13 @@ function displayMoney(amount, from, chargedIn, fixedDigits) {
   return money(target === "CNY" ? value * rate : value / rate, target, fixedDigits);
 }
 
-// Usage totals arrive in USD with the one currency they were charged in, if any.
 function usageMoney(valueUSD, chargedIn, fixedDigits) { return displayMoney(valueUSD, "USD", chargedIn, fixedDigits); }
 
-// A request's cost and rates are in the currency of its price.
 function costMoney(amount, currency, fixedDigits) { return displayMoney(amount, currency, currency, fixedDigits); }
 
 function commonChargedIn(totals) {
   const currencies = new Set(totals.filter((total) => total.cost_usd > 0).map((total) => total.charged_in || ""));
   return currencies.size === 1 ? [...currencies][0] : "";
-}
-
-function loadedCountText(loaded, total, complete) {
-  return loaded > total || (complete && loaded !== total)
-    ? m("ui.loaded_value_records_value_currently_match", { v0: int(loaded), v1: int(total) })
-    : m("ui.loaded_value_value_records", { v0: int(loaded), v1: int(total) });
 }
 
 function int(value) { return Number(value || 0).toLocaleString(locale()); }
@@ -115,7 +130,6 @@ function compactResetDate(date) {
   return pad(date.getMonth() + 1) + "/" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 
-// Time until a moment in its largest whole unit, as "in 3 hours" or, with the left form, "3 hours left".
 function compactTimeUntil(seconds, form = "in") {
   if (seconds < 60) return m(form === "left" ? "ui.less_than_a_minute_left" : "ui.in_less_than_a_minute");
   const [unit, size] = seconds >= 86400 ? ["day", 86400] : seconds >= 3600 ? ["hour", 3600] : ["minute", 60];
@@ -128,7 +142,6 @@ function previewCredential(value) {
   return value.slice(0, 6) + "…" + value.slice(-4);
 }
 
-// Format display labels without changing API values or editable text.
 function displayLabel(value) {
   return window.billingI18n.isMessage(value) ? value : String(value ?? "").replace(/\s*·\s*/g, DISPLAY_SEPARATOR);
 }
@@ -169,7 +182,6 @@ function apiKeyIdentity(view) {
   const preview = String(view.preview || "");
   const candidate = view.label || "";
   const name = String(candidate);
-  // Account views identify the caller by label and preview alone, without a scope.
   const label = name && name !== preview && name !== scope ? candidate : "";
   const primary = label || preview || (scope ? "unknown" : m("ui.unassigned"));
   const secondary = label ? preview : "";
@@ -192,7 +204,6 @@ function matchesTerm(text, term) {
   return (!term || String(displayLabel(text)).toLowerCase().includes(String(displayLabel(term)).toLowerCase()));
 }
 
-// Group prefixed and unprefixed variants by base model name.
 function modelIdParts(modelID) {
   const slash = modelID.indexOf("/");
   if (slash < 0) return { name: modelID, prefix: "" };

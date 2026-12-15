@@ -2,9 +2,9 @@ function renderAccountProfile() {
   const profile = resources.account.profile.value;
   const tracked = profile?.tracked === true;
   $("account-untracked").classList.toggle("hidden", !profile || tracked);
-  $("account-content").classList.toggle("hidden", !tracked);
+  $("app").classList.toggle("untracked", !tracked);
   if (tracked) $("account-identity").replaceChildren(displayText(apiKeyIdentity(profile.identity || {}).text));
-  else closeSharedTimePopover(true);
+  else closeSharedTimePopover();
   return tracked;
 }
 
@@ -32,24 +32,16 @@ function renderAccountSubscription() {
   target.replaceChildren(renderQuotaWindows(subscription, true));
 }
 
+// /v1/models already applies the key's routing rules.
 function renderAccountModels() {
   const data = resources.account;
   const target = $("account-models");
-  if (renderDataPending(target, [data.models, data.catalog, data.routing], m("ui.loading_model_prices"))) return;
-  const access = data.routing.value;
-  const directory = data.models.value;
-  const modelScope = new Set(access.models.map((model) => model.toLowerCase()));
-  const deniedModels = new Set((access.denied_models || []).map((model) => model.toLowerCase()));
-  // A host that filters model catalogs has already applied every rule to the key's directory.
-  const models = (
-    access.catalog_filtered
-      ? directory
-      : !modelScope.size ? directory : directory.length ? directory.filter((model) => modelScope.has(model.toLowerCase())) : access.models
-  )
-    .filter((model) => !deniedModels.has(model.toLowerCase()))
-    .slice()
-    .sort(compareModelId);
-  renderCollection(target, models, { attrs: { class: "display-contents" }, empty: m("ui.no_model_prices"), render: renderAccountModel });
+  if (renderDataPending(target, [data.models, data.catalog], m("ui.loading_model_prices"))) return;
+  renderCollection(target, data.models.value, {
+    attrs: { class: "display-contents" },
+    empty: m("ui.no_model_prices"),
+    render: renderAccountModel
+  });
 }
 
 function renderAccountRouting() {
@@ -132,12 +124,14 @@ function renderAccountModel(model) {
   const fields = [[m("ui.input"), "input_per_1m"], [m("ui.output"), "output_per_1m"]];
   const longContext = price?.long_context;
   for (const [label, field] of [[m("ui.cache_read"), "cache_read_per_1m"], [m("ui.cache_write"), "cache_write_per_1m"]]) {
-    if (price?.[field] != null || longContext?.[field] != null) fields.push([label, field]);
+    if (price?.[field] != null || longContext?.[field] != null || MODALITY_RATE_FIELDS.some(([, fields]) => price?.[fields[field]] != null))
+      fields.push([label, field]);
   }
   const threshold = longContext ? ">" + tokenThreshold(longContext.threshold_input_tokens) : "";
   const priceRows = price
     ? fields.map(([label, field]) => ({
         label,
+        field,
         base: price[field] == null ? null : Number(price[field]),
         long: longContext?.[field] == null ? null : Number(longContext[field])
       }))
@@ -147,7 +141,7 @@ function renderAccountModel(model) {
       "div",
       { class: "account-model-price-row" + (longContext ? " tiered" : "") },
       el("span", { class: "account-model-price-label" }, item.label),
-      el("strong", { class: "mono account-model-base-price" }, item.base == null ? "—" : money(item.base, price.currency)),
+      el("strong", { class: "mono account-model-base-price" }, priceRateValue(price, item.field, item.base)),
       longContext
         ? el(
             "span",
@@ -155,7 +149,7 @@ function renderAccountModel(model) {
             item.long != null
               ? [
                   el("span", { class: "account-model-threshold" }, threshold),
-                  el("strong", { class: "mono" }, money(item.long, price.currency))
+                  el("strong", { class: "mono" }, priceRateValue(price, item.field, item.long))
                 ]
               : el("span", { class: "muted" }, "—")
           )
@@ -163,7 +157,7 @@ function renderAccountModel(model) {
     );
   return el(
     "div",
-    { class: "account-model-card" },
+    { class: "inset-card account-model-card" },
     el("b", { class: "mono account-model-name", "data-tip": model, "data-tip-overflow": "" }, model),
     price
       ? el("div", { class: "account-model-price-list" }, priceRows.map(priceRow))

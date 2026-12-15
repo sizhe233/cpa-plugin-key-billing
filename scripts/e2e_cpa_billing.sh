@@ -7,13 +7,15 @@ set -euo pipefail
 # Each argument names one CLIProxyAPI to test, and they are tested in turn:
 #
 #	不传参数            GitHub 上的最新发布版
-#	7.3.7               GitHub 上的该发布版
+#	8.0.44              GitHub 上的该发布版
 #	../CLIProxyAPI      代码目录，现场构建
 #	../cli-proxy-api    可执行文件，直接使用
+# Set CPA_E2E_REQUIRE_TOKEN_DETAILS=1 for hosts that expose image, audio, and
+# cache-TTL counters. Each added streaming/nonstreaming case must then report all details.
 readonly github_repo="router-for-me/CLIProxyAPI"
-# The upstream is scripts/dummy_provider.py: it answers all four protocols this
-# suite routes to, so model requests need no real credentials and return fixed
-# token counts. Reference prices are downloaded separately from models.dev.
+# The upstream is scripts/dummy_provider.py: it answers all four protocols and
+# Images API requests, so model requests use dummy credentials and fixed token
+# counts. Reference prices are downloaded separately from models.dev.
 readonly upstream_api_key="dummy-upstream-key-e2e"
 readonly expected_input_tokens=128
 readonly expected_output_tokens=8
@@ -21,6 +23,11 @@ readonly expected_cache_read_tokens=32
 readonly expected_cache_write_tokens=16
 readonly usage_settle_seconds=1
 readonly base_port="${CPA_E2E_BASE_PORT:-28317}"
+readonly require_token_details="${CPA_E2E_REQUIRE_TOKEN_DETAILS:-0}"
+case "$require_token_details" in
+  0|1) ;;
+  *) echo "CPA_E2E_REQUIRE_TOKEN_DETAILS 必须为 0 或 1。" >&2; exit 1 ;;
+esac
 targets=("$@")
 if (( ${#targets[@]} == 0 )); then
   targets=(latest)
@@ -175,7 +182,7 @@ resolve_host() {
   fi
   if [[ -f "$target" && -x "$target" ]]; then
     host_label="$target"
-    host_binary="$target"
+    host_binary="$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)/$(basename -- "$target")"
     return
   fi
   version="$(resolve_version "$target")"
@@ -301,6 +308,7 @@ client_endpoint() {
   case "$client" in
     chat) printf '/v1/chat/completions' ;;
     responses) printf '/v1/responses' ;;
+    images) printf '/v1/images/generations' ;;
     anthropic) printf '/v1/messages' ;;
     gemini)
       if [[ "$stream" == "true" ]]; then
@@ -411,6 +419,9 @@ request_body() {
     anthropic)
       program='{model: $model, messages: [{role: "user", content: $prompt}], max_tokens: $budget, stream: $stream}'
       ;;
+    images)
+      program='{model: $model, prompt: $prompt, size: "1024x1024", quality: "low", n: 1, stream: $stream}'
+      ;;
     gemini)
       # The model and the streaming mode belong to the URL here, so the body
       # carries neither.
@@ -421,7 +432,7 @@ request_body() {
     --argjson stream "$stream" --argjson budget "$max_output_tokens" "$program"
 }
 
-provider_source() {
+provider_credential() {
   local provider
   case "$1" in
     chat) provider="dummy-chat-e2e" ;;
@@ -457,6 +468,113 @@ wait_for_event_count() {
   return 1
 }
 
+assert_token_detail_billing() {
+  local port="$1" runtime_dir="$2" expected_count="$3"
+  local protocol model stream body response_file events_file endpoint details observed
+  management_call DELETE "$port" "/v0/management/plugins/cpa-key-billing/prices?model_id=codex%2Fgpt-image-1.5" >/dev/null
+  management_call PUT "$port" "/v0/management/plugins/cpa-key-billing/prices" \
+    -H "Content-Type: application/json" \
+    --data '{"model_id":"e2e-chat-audio","currency":"USD","input_per_1m":1,"cache_read_per_1m":0.1,"cache_write_per_1m":1.25,"output_per_1m":2,"audio_input_per_1m":5,"audio_cache_read_per_1m":2,"audio_output_per_1m":10}' >/dev/null
+  for protocol in images anthropic chat; do
+    case "$protocol" in
+      images) model="codex/gpt-image-1.5" ;;
+      anthropic) model="e2e-claude-cache-ttl" ;;
+      chat) model="e2e-chat-audio" ;;
+    esac
+    for stream in false true; do
+      body="$(request_body "$protocol" "$model" "$stream" "Draw a small blue square.")"
+      response_file="$runtime_dir/responses/token-detail-$protocol-$stream.txt"
+      events_file="$runtime_dir/responses/token-detail-$protocol-$stream.json"
+      endpoint="$(client_endpoint "$protocol" "$model" "$stream")"
+      api_call "$port" "Token 明细：$protocol ($stream)" "$endpoint" "$body" "$protocol" "$response_file"
+      if [[ "$protocol" == images ]]; then
+        if ! jq -eRs --argjson stream "$stream" '
+          (if $stream then
+             [split("\n")[] | select(startswith("data:")) | sub("^data:[ ]?"; "") | fromjson? |
+               select(.type == "image_generation.completed")] | last
+           else fromjson end) |
+          (if $stream then .b64_json else .data[0].b64_json end | length > 0) and
+          .usage.input_tokens == 80 and .usage.output_tokens == 1056
+        ' "$response_file" >/dev/null; then
+          echo "Images API 未返回预期图像及 usage：stream=$stream。" >&2
+          return 1
+        fi
+      fi
+      expected_count=$((expected_count + 1))
+      wait_for_event_count "$port" "$expected_count" "$events_file"
+      details="$(jq -c --arg protocol "$protocol" '.entries[0].cost |
+        if $protocol == "images" then {image_input_tokens, image_cache_read_tokens, image_output_tokens}
+        elif $protocol == "anthropic" then {cache_write_5m_tokens, cache_write_1h_tokens}
+        else {audio_input_tokens, audio_cache_read_tokens, audio_output_tokens} end' "$events_file")"
+      observed="$(jq -r 'if all(.[]; . != null) then "complete" elif any(.[]; . != null) then "partial" else "absent (parent-rate fallback)" end' <<<"$details")"
+      log_step "Token 明细观测：$protocol stream=$stream strict=$require_token_details observed=$observed $details"
+      if ! jq -e --arg model "$model" --arg protocol "$protocol" --arg endpoint "$endpoint" \
+        --argjson stream "$stream" --argjson strict "$require_token_details" '
+        def near($expected): (. - $expected | fabs) < 0.000000000001;
+        .entries[0] | .billing_model == $model and .accounting_quality == "complete" and .failed == false and
+        .endpoint == $endpoint and .stream == $stream and
+        (if $protocol == "images" then
+          .price_source == "builtin" and (.cost |
+            (if $strict == 1 then .image_input_tokens != null and .image_cache_read_tokens != null and .image_output_tokens != null else true end) and
+            .uncached_input_tokens == 80 and .cache_read_tokens == 0 and .cache_write_tokens == 0 and .billed_output_tokens == 1056 and
+            (if .image_input_tokens != null then
+              .image_input_tokens == 50 and .image_cache_read_tokens == 0 and
+              .applied_image_input_per_1m == 8 and .applied_image_cache_read_per_1m == 2 and
+              (.image_input | near(50 * 8 / 1000000)) and (.image_cache_read == 0) and
+              (.uncached_input | near((30 * 5 + 50 * 8) / 1000000))
+             else .image_cache_read_tokens == null and (.uncached_input | near(80 * 5 / 1000000)) end) and
+            (if .image_output_tokens != null then
+              .image_output_tokens == 1056 and .applied_image_output_per_1m == 32 and
+              (.image_output | near(1056 * 32 / 1000000)) and (.output | near(1056 * 32 / 1000000))
+             else (.output | near(1056 * 10 / 1000000)) end) and .cache_read == 0 and .cache_write == 0)
+         elif $protocol == "anthropic" then
+          .price_source == "custom" and (.cost |
+            (if $strict == 1 then .cache_write_5m_tokens != null and .cache_write_1h_tokens != null else true end) and
+            .uncached_input_tokens == 80 and .cache_read_tokens == 32 and .cache_write_tokens == 16 and .billed_output_tokens == 8 and
+            (.cache_write_5m_tokens == null or .cache_write_5m_tokens == 6) and
+            (.cache_write_1h_tokens == null or .cache_write_1h_tokens == 10) and
+            (if .cache_write_1h_tokens != null then
+              (.applied_cache_write_1h_per_1m | near(2)) and (.cache_write_1h | near(10 * 2 / 1000000)) and
+              (.cache_write | near((6 * 1.25 + 10 * 2) / 1000000))
+             else (.cache_write | near(16 * 1.25 / 1000000)) end) and
+            (.uncached_input | near(80 / 1000000)) and (.cache_read | near(32 * 0.1 / 1000000)) and
+            (.output | near(8 * 2 / 1000000)))
+         else
+          .price_source == "custom" and (.cost |
+            .currency == "USD" and
+            (if $strict == 1 then .audio_input_tokens != null and .audio_cache_read_tokens != null and .audio_output_tokens != null else true end) and
+            .uncached_input_tokens == 80 and .cache_read_tokens == 32 and .cache_write_tokens == 16 and .billed_output_tokens == 8 and
+            (if .audio_input_tokens != null then
+              .audio_input_tokens == 20 and .audio_cache_read_tokens == 4 and
+              .applied_audio_input_per_1m == 5 and .applied_audio_cache_read_per_1m == 2 and
+              (.audio_input | near(20 * 5 / 1000000)) and (.audio_cache_read | near(4 * 2 / 1000000)) and
+              (.uncached_input | near((60 * 1 + 20 * 5) / 1000000)) and
+              (.cache_read | near((28 * 0.1 + 4 * 2) / 1000000))
+             else
+              .audio_cache_read_tokens == null and
+              (.audio_input // 0) == 0 and (.audio_cache_read // 0) == 0 and
+              (.applied_audio_input_per_1m // 0) == 0 and (.applied_audio_cache_read_per_1m // 0) == 0 and
+              (.uncached_input | near(80 * 1 / 1000000)) and (.cache_read | near(32 * 0.1 / 1000000))
+             end) and
+            (if .audio_output_tokens != null then
+              .audio_output_tokens == 3 and .applied_audio_output_per_1m == 10 and
+              (.audio_output | near(3 * 10 / 1000000)) and
+              (.output | near((5 * 2 + 3 * 10) / 1000000))
+             else
+              (.audio_output // 0) == 0 and (.applied_audio_output_per_1m // 0) == 0 and
+              (.output | near(8 * 2 / 1000000))
+             end) and
+            (.cache_write | near(16 * 1.25 / 1000000)))
+         end) and
+        (.cost | (.total - (.uncached_input + .cache_read + .cache_write + .output) | fabs) < 0.000000000001)
+      ' "$events_file" >/dev/null; then
+        echo "${protocol} 的图像、音频或缓存 TTL 明细与计费不正确。" >&2
+        return 1
+      fi
+    done
+  done
+}
+
 assert_billing_entry() {
   local port="$1"
   local expected_count="$2"
@@ -467,9 +585,9 @@ assert_billing_entry() {
   local request_events_file="$7"
   local response_file="$8"
   local stream="$9"
-  local expected_source expected_executor expected_uncached expected_cache_write usage input output entry_file
+  local expected_credential expected_executor expected_uncached expected_cache_write usage input output entry_file
   local billed_uncached billed_cache_read billed_cache_write billed_input billed_output
-  expected_source="$(provider_source "$upstream")"
+  expected_credential="$(provider_credential "$upstream")"
   case "$upstream" in
     chat) expected_executor="OpenAICompatExecutor" ;;
     responses) expected_executor="CodexExecutor" ;;
@@ -486,17 +604,17 @@ assert_billing_entry() {
     --arg upstream_models "$upstream_models" \
     --arg billing_model "$billing_model" \
     --arg executor_type "$expected_executor" \
-    --arg source "$expected_source" '
+    --arg credential "$expected_credential" '
       (.upstream_model as $actual | ($upstream_models | split(",") | index($actual)) != null) and
       .billing_model == $billing_model and
       .executor_type == $executor_type and
       .failed == false and
-      .source == $source and
+      .credential == $credential and
       .accounting_quality == "complete" and
       .price_source == "custom" and
       .cost.currency == "USD" and .cost.total > 0
     ' "$entry_file" >/dev/null; then
-    echo "${client} → ${upstream} 的模型、来源、usage 或定价不正确。" >&2
+    echo "${client} → ${upstream} 的模型、凭证、usage 或定价不正确。" >&2
     return 1
   fi
 
@@ -602,7 +720,7 @@ assert_route_model_policy() {
   if ! jq -e --arg model "gpt-5.6-sol" '
       [.entries[]
         | select(.level == "debug" and (.message | startswith("route ")))
-        | (.message | gsub("&#34;"; "\"") | ltrimstr("route ") | fromjson)
+        | (.message | ltrimstr("route ") | fromjson)
         | select(.model == $model and .model_result == "deny" and .credential_result == "not_reached")]
       | length == 3' "$plugin_logs_file" >/dev/null; then
     echo "插件日志缺少合并后的模型路由记录：$(jq -c '.entries' "$plugin_logs_file")" >&2
@@ -625,28 +743,14 @@ assert_route_model_policy() {
     "$runtime_dir/responses/model-restored.json" false
 }
 
-# Hosts with host.auth.models filter model catalogs and tell why a routed
-# request found no credential.
-credential_models_supported() {
-  account_call "$1" "/v0/resource/plugins/cpa-key-billing/routing" |
-    jq -er '.catalog_filtered | if type == "boolean" then tostring else error("账户路由缺少 catalog_filtered") end'
-}
-
-# Prints the route log result and message for a request whose allowed
-# credentials do not serve its model. Older hosts report a generic mismatch.
-unserved_route() {
-  if [[ "$(credential_models_supported "$1")" == "true" ]]; then
-    printf '%s\t%s\n' no_credential "None of the upstream credentials allowed by this API key's routing rules serves this model"
-  else
-    printf '%s\t%s\n' no_match "No available upstream credentials match the routing rules"
-  fi
-}
+# Admission refuses a request whose allowed credentials do not serve its model.
+readonly unserved_route_message='None of the upstream credentials allowed by this API key'"'"'s routing rules serves model "e2e-credential-route".'
 
 # Deny-only policies, direct allow conflicts, and exact exclusions must affect
 # the real host candidate set and leave no usage records for refused requests.
 assert_route_blacklist_policy() {
   local port="$1" runtime_dir="$2" expected_count="$3"
-  local scope route denied_ref body http_status requested unserved_message
+  local scope route denied_ref body http_status requested
   local events_file="$runtime_dir/blacklist-events.json"
   local response_file="$runtime_dir/responses/blacklist-blocked.json"
   management_call GET "$port" "/v0/management/plugins/cpa-key-billing/keys" >"$runtime_dir/blacklist-keys.json"
@@ -682,10 +786,9 @@ assert_route_blacklist_policy() {
   management_call PATCH "$port" "/v0/management/plugins/cpa-key-billing/routes" \
     -H "Content-Type: application/json" \
     --data "$(jq -nc --arg id "$route" '{id:$id,rule:{denied_credential_providers:[{source:"ai-providers",provider:"openai-compatible-route-allowed-e2e"},{source:"ai-providers",provider:"openai-compatible-route-denied-e2e"}]}}')" >/dev/null
-  IFS=$'\t' read -r _ unserved_message < <(unserved_route "$port")
   http_status="$(curl -sS --max-time 30 -H "Content-Type: application/json" -H "Authorization: Bearer e2e-downstream-key" --data "$body" --output "$response_file" --write-out '%{http_code}' "http://127.0.0.1:$port/v1/chat/completions")"
-  if [[ "$http_status" != "503" ]] || ! jq -e --arg message "$unserved_message" '.error.message == $message' "$response_file" >/dev/null; then
-    echo "全部候选被黑名单排除后未返回 503。" >&2
+  if [[ "$http_status" != "403" ]] || ! jq -e --arg message "$unserved_route_message" '.error.message == $message' "$response_file" >/dev/null; then
+    echo "全部候选被黑名单排除后未返回 403：HTTP $http_status $(jq -c '.' "$response_file")" >&2
     return 1
   fi
 
@@ -724,25 +827,14 @@ catalog_ids() {
   curl -fsS --max-time 30 "$@" "http://127.0.0.1:$port$path" | jq -c "$filter | sort"
 }
 
-# Hosts with host.auth.models list only the models a key's routing rules let it
-# call, in every catalog format; older hosts keep the full catalog. Management
-# panels and explicit requests always see every model.
+# Model catalogs list only the models a key's routing rules let it call, in
+# every catalog format. Management panels and explicit requests always see
+# every model.
 assert_model_catalog_filter() {
   local port="$1"
-  local filtering expected format path filter full filtered panel_header panel
+  local expected format path filter full filtered panel_header panel
   local -a auth
 
-  filtering="$(credential_models_supported "$port")"
-  if [[ "$host_label" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-    expected=false
-    if [[ "$(printf '%s\n' 8.0.37 "${BASH_REMATCH[1]}" | sort -V | head -n 1)" == "8.0.37" ]]; then
-      expected=true
-    fi
-    if [[ "$filtering" != "$expected" ]]; then
-      echo "CLIProxyAPI ${host_label} 的模型列表过滤状态为 ${filtering}，应为 ${expected}。" >&2
-      return 1
-    fi
-  fi
   for format in openai claude gemini codex; do
     auth=(-H "Authorization: Bearer e2e-downstream-key")
     path="/v1/models"
@@ -764,10 +856,7 @@ assert_model_catalog_filter() {
     esac
     full="$(catalog_ids "$port" "$path" "$filter" "${auth[@]}" -H "X-CPA-Key-Billing-Models: all")"
     filtered="$(catalog_ids "$port" "$path" "$filter" "${auth[@]}")"
-    expected="$full"
-    if [[ "$filtering" == "true" ]]; then
-      expected="$(jq -c 'map(select(. == "e2e-credential-route"))' <<<"$full")"
-    fi
+    expected="$(jq -c 'map(select(. == "e2e-credential-route"))' <<<"$full")"
     if [[ "$filtered" != "$expected" ]]; then
       echo "${format} 模型列表过滤结果不符：实际 ${filtered}，应为 ${expected}。" >&2
       return 1
@@ -780,11 +869,7 @@ assert_model_catalog_filter() {
       fi
     done
   done
-  if [[ "$filtering" == "true" ]]; then
-    log_step "四种模型列表均按路由规则过滤，管理面板仍为完整列表"
-  else
-    log_step "宿主不支持模型列表过滤，四种模型列表保持完整"
-  fi
+  log_step "四种模型列表均按路由规则过滤，管理面板仍为完整列表"
 }
 
 # Verify that a source-qualified Provider rule and an exact-Credential rule both
@@ -793,9 +878,10 @@ assert_route_credential_policy() {
   local port="$1"
   local runtime_dir="$2"
   local expected_count="$3"
-  local scope route allowed_ref body http_status response_file unserved_result unserved_message
-  local access_file events_file plugin_logs_file
+  local scope route allowed_ref body http_status response_file etag
+  local access_file events_file plugin_logs_file headers_file
 
+  headers_file="$runtime_dir/openai-compatibility-headers.txt"
   access_file="$runtime_dir/credential-route-access.json"
   events_file="$runtime_dir/credential-route-events.json"
   plugin_logs_file="$runtime_dir/credential-route-plugin-logs.json"
@@ -829,17 +915,32 @@ assert_route_credential_policy() {
     return 1
   fi
 
-  # scheduler.pick has now observed both config-backed candidates, so the safe
-  # inventory contains the opaque reference needed to test an exact binding.
+  # The host reports config-backed keys before the admin page syncs their
+  # names, so the inventory already holds the opaque reference.
   management_call GET "$port" "/v0/management/plugins/cpa-key-billing/credentials" >"$access_file"
-  if ! jq -e '
-      first(.credentials[] | select(.source == "ai-providers" and .provider == "openai-compatible-route-allowed-e2e")) |
-      .display_name == "e2e-ro…1111"
-    ' "$access_file" >/dev/null; then
-    echo "配置型上游凭证未显示安全的 API Key 掩码：$(jq -c '.credentials' "$access_file")" >&2
+  allowed_ref="$(jq -er 'first(.credentials[] | select(.source == "ai-providers" and .provider == "openai-compatible-route-allowed-e2e")).ref' "$access_file")"
+  # The admin page syncs configured entries by their host auth index; a synced
+  # entry must take the runtime identity the scheduler sees.
+  management_call GET "$port" "/v8/management/config/api-keys/openai-compatibility" \
+    --dump-header "$headers_file" >"$runtime_dir/openai-compatibility.json"
+  # Conditional writes of this configuration need a strong ETag; W/ marks a weak one.
+  etag="$(awk 'tolower($1) == "etag:" {gsub(/\r/, "", $2); print $2}' "$headers_file" | tail -n 1)"
+  if [[ "$etag" != '"'?*'"' ]]; then
+    echo "v8 上游配置查询未返回强 ETag：${etag:-无}" >&2
     return 1
   fi
-  allowed_ref="$(jq -er 'first(.credentials[] | select(.source == "ai-providers" and .provider == "openai-compatible-route-allowed-e2e")).ref' "$access_file")"
+  management_call POST "$port" "/v0/management/plugins/cpa-key-billing/credentials/sync" \
+    -H "Content-Type: application/json" \
+    --data "$(jq -c '{credentials: [.[] | select(.name == "route-allowed-e2e") | .keys[0] |
+      {config_ref: ("sha256:" + "0" * 64), provider: "openai-compatible-route-allowed-e2e", auth_index, key_preview: "e2e-ro…1111"}]}' \
+      "$runtime_dir/openai-compatibility.json")" >"$access_file"
+  if ! jq -e --arg ref "$allowed_ref" '
+      [.credentials[] | select(.provider == "openai-compatible-route-allowed-e2e")] |
+      length == 1 and .[0].ref == $ref and .[0].display_name == "e2e-ro…1111"
+    ' "$access_file" >/dev/null; then
+    echo "同步的配置型凭证未使用宿主的运行时标识：$(jq -c '.credentials' "$access_file")" >&2
+    return 1
+  fi
   management_call PATCH "$port" "/v0/management/plugins/cpa-key-billing/routes" \
     -H "Content-Type: application/json" \
     --data "$(jq -nc --arg id "$route" --arg ref "$allowed_ref" '{id:$id,rule:{models:["e2e-other-route-model"],credential_ids:[$ref],credential_providers:[]}}')" \
@@ -868,11 +969,10 @@ assert_route_credential_policy() {
     --output "$response_file" \
     --write-out '%{http_code}' \
     "http://127.0.0.1:$port/v1/chat/completions")"
-  IFS=$'\t' read -r unserved_result unserved_message < <(unserved_route "$port")
-  if [[ "$http_status" != "503" ]] || ! jq -e --arg message "$unserved_message" '
-      .error.type == "server_error" and .error.code == "internal_server_error" and .error.message == $message
+  if [[ "$http_status" != "403" ]] || ! jq -e --arg message "$unserved_route_message" '
+      .error.type == "permission_error" and .error.message == $message
     ' "$response_file" >/dev/null; then
-    echo "没有合格凭证时未按预期返回 503：HTTP $http_status $(jq -c '.' "$response_file")" >&2
+    echo "没有合格凭证时未按预期返回 403：HTTP $http_status $(jq -c '.' "$response_file")" >&2
     return 1
   fi
   management_call GET "$port" "/v0/management/plugins/cpa-key-billing/events?limit=100" >"$events_file"
@@ -882,14 +982,14 @@ assert_route_credential_policy() {
   fi
 
   management_call GET "$port" "/v0/management/plugins/cpa-key-billing/plugin-logs" >"$plugin_logs_file"
-  if ! jq -e --arg result "$unserved_result" '
+  if ! jq -e '
       [.entries[]
         | select(.message | startswith("route "))
-        | (.message | gsub("&#34;"; "\"") | ltrimstr("route ") | fromjson)
+        | (.message | ltrimstr("route ") | fromjson)
         | select(.model == "e2e-credential-route")] as $rows |
       ($rows | length) == 3 and
       ([ $rows[] | select(.status == 200) ] | length) == 2 and
-      ([ $rows[] | select(.status == 503 and .credential_result == $result) ] | length) == 1 and
+      ([ $rows[] | select(.status == 403 and .credential_result == "no_credential") ] | length) == 1 and
       all($rows[] | select(.status == 200);
         .model_result == "allow" and .credential_policy == "restricted" and .credential_result == "allow" and
         ((.selected_credential // "") | length) > 0 and
@@ -1172,6 +1272,69 @@ assert_quota_exhausted() {
   management_call DELETE "$port" "/v0/management/plugins/cpa-key-billing/plans?id=$plan" >/dev/null
 }
 
+assert_shared_quota() {
+  local port="$1" runtime_dir="$2" key body status scope
+  local api="/v0/management/plugins/cpa-key-billing"
+  local keys_file="$runtime_dir/shared-keys.json"
+  local configured_keys_file="$runtime_dir/configured-keys.json"
+  # The admin page synchronizes the key array CPA's v8 configuration returns.
+  management_call GET "$port" "/v8/management/config/access/api-keys" >"$configured_keys_file"
+  if ! jq -e '. == ["e2e-downstream-key", "e2e-shared-key"]' "$configured_keys_file" >/dev/null; then
+    echo "v8 下游 Key 列表与测试配置的两条虚拟 Key 不一致。" >&2
+    return 1
+  fi
+  management_call POST "$port" "$api/keys/sync" -H "Content-Type: application/json" \
+    --data "$(jq -c '{keys: .}' "$configured_keys_file")" >/dev/null
+  management_call GET "$port" "$api/keys" >"$keys_file"
+  management_call POST "$port" "$api/plans" -H "Content-Type: application/json" \
+    --data "$(jq -c '{id:"shared-e2e", name:"Shared", shared_quota:true,
+      windows:[{name:"Hourly", period_seconds:3600, request_limit:2, token_limit:100000,
+        amount:10, cycle_anchor_at:((now + 1800 | floor) | todateiso8601)}],
+      scopes:[.keys[] | select(.in_config) | .scope]}' "$keys_file")" >/dev/null
+  body="$(request_body chat "gpt-5.6-sol" false "Reply with exactly OK.")"
+  for key in e2e-downstream-key e2e-shared-key; do
+    status="$(curl -sS --max-time 30 -H "Content-Type: application/json" -H "Authorization: Bearer $key" \
+      --data "$body" --output "$runtime_dir/responses/shared-spend.json" --write-out '%{http_code}' \
+      "http://127.0.0.1:$port/v1/chat/completions")"
+    if [[ "$status" != "200" ]]; then
+      echo "共享额度未耗尽时的请求失败：HTTP $status" >&2
+      return 1
+    fi
+    sleep "$usage_settle_seconds"
+  done
+  management_call GET "$port" "$api/keys" >"$keys_file"
+  if ! jq -e '[.keys[] | select(.plan_id == "shared-e2e")] |
+      length == 2 and all(.[]; .shared_quota and .blocked and
+        all(.windows[].dimensions[] | select(.metric == "requests"); .used == 2))' "$keys_file" >/dev/null; then
+    echo "多个 Key 未累计扣减共享额度" >&2
+    return 1
+  fi
+  management_call GET "$port" "$api/events?limit=2" >"$runtime_dir/shared-events.json"
+  if ! jq -e '.entries | length == 2 and (map(.scope) | unique | length == 2)' "$runtime_dir/shared-events.json" >/dev/null; then
+    echo "共享额度丢失了各 Key 的独立用量记录" >&2
+    return 1
+  fi
+  for key in e2e-downstream-key e2e-shared-key; do
+    status="$(curl -sS --max-time 30 -H "Content-Type: application/json" -H "Authorization: Bearer $key" \
+      --data "$body" --output "$runtime_dir/responses/shared-blocked.json" --write-out '%{http_code}' \
+      "http://127.0.0.1:$port/v1/chat/completions")"
+    if [[ "$status" != "429" ]]; then
+      echo "共享额度耗尽后未统一拦截：HTTP $status" >&2
+      return 1
+    fi
+  done
+  scope="$(jq -er 'first(.keys[] | select(.plan_id == "shared-e2e")).scope' "$keys_file")"
+  management_call POST "$port" "$api/keys/reset" -H "Content-Type: application/json" \
+    --data "$(jq -nc --arg scope "$scope" '{mode:"all",scopes:[$scope]}')" >/dev/null
+  management_call GET "$port" "$api/keys" >"$keys_file"
+  if ! jq -e '[.keys[] | select(.plan_id == "shared-e2e")] |
+      length == 2 and all(.[]; (.blocked | not) and all(.windows[].dimensions[]; .used == 0))' "$keys_file" >/dev/null; then
+    echo "单 Key 重置未清零整个共享额度池" >&2
+    return 1
+  fi
+  management_call DELETE "$port" "$api/plans?id=shared-e2e" >/dev/null
+}
+
 assert_headless_price_admission() {
   local port="$1" runtime_dir="$2" client header_line body endpoint http_status
   local -a headers
@@ -1215,7 +1378,7 @@ assert_unpriced_model_policy() {
   for enabled in true false; do
     management_call GET "$port" "/v0/management/plugins/cpa-key-billing/plugin-logs" >"$logs_file"
     previous_updates="$(jq '[.entries[] | select(.message == "Configuration updated: enabled")] | length' "$logs_file")"
-    management_call PATCH "$port" "/v0/management/plugins/cpa-key-billing/config" \
+    management_call PATCH "$port" "/v8/management/config/plugins/configs/cpa-key-billing" \
       -H "Content-Type: application/json" --data "{\"allow_unpriced_models\":$enabled}" >/dev/null
     # The host reloads configuration asynchronously; wait for the plugin to apply it.
     attempts=0
@@ -1308,6 +1471,32 @@ assert_reference_price_billing() {
   log_step "参考价已验证：普通模型及带前缀、思考后缀的模型，流式和非流式均按参考价记账"
 }
 
+assert_credential_connection_test() {
+  local port="$1" runtime_dir="$2" auth_index count
+  local events_file="$runtime_dir/connection-test-events.json"
+  local response_file="$runtime_dir/responses/connection-test.json"
+  management_call GET "$port" "/v8/management/config/api-keys/openai-compatibility" >"$runtime_dir/connection-test-providers.json"
+  auth_index="$(jq -er '.[] | select(.name == "route-allowed-e2e") | .keys[0].auth_index' \
+    "$runtime_dir/connection-test-providers.json")"
+  management_call GET "$port" "/v0/management/plugins/cpa-key-billing/events?limit=100" >"$events_file"
+  count="$(jq -er '.entries | length' "$events_file")"
+
+  management_call POST "$port" "/v0/management/plugins/cpa-key-billing/credentials/test" \
+    -H "Content-Type: application/json" --data "$(jq -nc --arg index "$auth_index" '{auth_index:$index}')" >"$response_file"
+  if ! jq -e '.model == "e2e-credential-route"' "$response_file" >/dev/null; then
+    echo "连接测试未使用凭证的首个模型：$(cat "$response_file")" >&2
+    return 1
+  fi
+  wait_for_event_count "$port" "$((count + 1))" "$events_file"
+  if ! jq -e --arg index "$auth_index" '
+      .entries[0] | .scope == "" and .auth_index == $index and .billing_model == "e2e-credential-route" and .failed == false
+    ' "$events_file" >/dev/null; then
+    echo "连接测试请求未固定到所选凭证：$(jq -c '.entries[0]' "$events_file")" >&2
+    return 1
+  fi
+  log_ok "连接测试：请求固定到所选凭证，并记为无 Key 请求"
+}
+
 run_target() {
   local target="$1"
   local index="$2"
@@ -1315,10 +1504,10 @@ run_target() {
   local target_dir="$run_dir/target-$index"
   local host_dir="$target_dir/host"
   local runtime_dir="$target_dir/runtime"
-  local api_key_json plugins_file prompt account_access_file account_prices_file account_events_file
+  local api_key_json plugins_file quota_file quota_filter quota_label http_status prompt account_access_file account_prices_file account_events_file
   local client upstream stream endpoint body mode extension response_file request_events_file
   local client_label upstream_label mode_label request_number requested_model billing_model upstream_models model_id
-  local model_case case_name actual_upstream_model expected_source expected_uncached expected_cache_write
+  local model_case case_name actual_upstream_model expected_credential expected_uncached expected_cache_write
   local request_index expected_requests actual_requests matrix_index matrix_failed matrix_logs_ok matches usage input output
   local -a provider_cases model_cases matrix_pids matrix_labels matrix_clients matrix_upstreams matrix_streams
   local -a matrix_models matrix_upstream_models matrix_responses matrix_errors matrix_request_ok matrix_ok matrix_reasons
@@ -1352,7 +1541,12 @@ run_target() {
     return 1
   fi
   log_step "启动 ${host_label}，监听 127.0.0.1:${port}"
-  "$host_binary" -config "$runtime_dir/config.yaml" -local-model >"$runtime_dir/host.log" 2>&1 &
+  # The host auto-loads .env from its working directory. Keep it inside the
+  # isolated test runtime so it cannot load private repository configuration.
+  (
+    cd "$runtime_dir"
+    exec "$host_binary" -config "$runtime_dir/config.yaml" -local-model
+  ) >"$runtime_dir/host.log" 2>&1 &
   active_pid=$!
   if ! wait_for_server "$port"; then
     tail -n 80 "$runtime_dir/host.log" >&2 || true
@@ -1360,19 +1554,35 @@ run_target() {
   fi
 
   plugins_file="$runtime_dir/plugins.json"
-  management_call GET "$port" "/v0/management/plugins" >"$plugins_file"
+  management_call GET "$port" "/v8/management/plugins" >"$plugins_file"
   if ! jq -e '.plugins[] | select(.id == "cpa-key-billing" and .registered == true and .effective_enabled == true)' "$plugins_file" >/dev/null; then
     echo "插件未在 CLIProxyAPI ${host_label} 中注册。" >&2
     tail -n 80 "$runtime_dir/host.log" >&2 || true
     return 1
   fi
   log_step "插件已注册并启用"
-  management_call GET "$port" "/v0/management/quota/providers" >"$runtime_dir/quota-providers.json"
-  if ! jq -e '.providers[] | select(.plugin_id == "cpa-key-billing" and .supports_reset == true and (.supported_providers | index("codex")))' "$runtime_dir/quota-providers.json" >/dev/null; then
+  quota_file="$runtime_dir/quota-providers.json"
+  quota_filter='.providers[] | select(.plugin_id == "cpa-key-billing" and .supports_reset == true and (.supported_providers | index("codex")))'
+  quota_label="标准额度查询与重置能力已注册"
+  http_status="$(curl -sS --max-time 30 \
+    -H "Authorization: Bearer e2e-management-key" \
+    --output "$quota_file" \
+    --write-out '%{http_code}' \
+    "http://127.0.0.1:$port/v0/management/quota/providers")"
+  if [[ "$http_status" == "404" ]]; then
+    # v8 has no quota provider list, so hosts without v0 only report the capability per plugin.
+    quota_file="$plugins_file"
+    quota_filter='.plugins[] | select(.id == "cpa-key-billing" and .supports_quota == true and .quota_provider == "cpa-key-billing")'
+    quota_label="标准额度能力已注册（宿主无额度提供方列表，未单独校验重置能力）"
+  elif [[ "$http_status" != "200" ]]; then
+    echo "读取标准额度能力失败，HTTP ${http_status}。" >&2
+    return 1
+  fi
+  if ! jq -e "$quota_filter" "$quota_file" >/dev/null; then
     echo "插件标准额度能力未注册。" >&2
     return 1
   fi
-  log_step "标准额度查询与重置能力已注册"
+  log_step "$quota_label"
 
   assert_headless_price_admission "$port" "$runtime_dir"
   account_call "$port" "/v1/models" >"$runtime_dir/models.json"
@@ -1480,7 +1690,7 @@ run_target() {
       continue
     fi
 
-    expected_source="$(provider_source "$upstream")"
+    expected_credential="$(provider_credential "$upstream")"
     expected_cache_write="$expected_cache_write_tokens"
     if [[ "$upstream" == "gemini" ]]; then
       expected_cache_write=0
@@ -1491,8 +1701,6 @@ run_target() {
     if [[ "${matrix_clients[$matrix_index]}" == "gemini" ]]; then
       endpoint='/v1beta/models/*action'
     fi
-    # Origin and stream fields are optional on older supported hosts. Missing
-    # trace identity must leave origin unknown, never infer it from usage.
     if ! jq -e \
       --arg billing_model "$billing_model" \
       --arg upstream_model "${matrix_upstream_models[$matrix_index]}" \
@@ -1500,16 +1708,16 @@ run_target() {
       --arg user_agent "$e2e_user_agent" \
       --arg forwarded_for "$e2e_forwarded_for" \
       --argjson stream "${matrix_streams[$matrix_index]}" \
-      --arg source "$expected_source" '
+      --arg credential "$expected_credential" '
         first(.entries[] | select(.billing_model == $billing_model)) |
         .upstream_model == $upstream_model and
-        .source == $source and
-        (if (.execution.trace_id // "") == "" then
-          (.endpoint // "") == "" and (.transport // "") == "" and
-          (.user_agent // "") == "" and (.x_forwarded_for // "") == ""
-        else .endpoint == $endpoint and .transport == "http" and
-          .user_agent == $user_agent and .x_forwarded_for == $forwarded_for end) and
-        (.stream == null or .stream == $stream) and
+        .credential == $credential and
+        (.execution.trace_id // "") != "" and
+        .execution.generate == true and
+        (.execution.selection_id | . == null or test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")) and
+        .endpoint == $endpoint and .transport == "http" and
+        .user_agent == $user_agent and .x_forwarded_for == $forwarded_for and
+        .stream == $stream and
         .failed == false and
         .accounting_quality == "complete" and
         .price_source == "custom" and
@@ -1517,7 +1725,7 @@ run_target() {
         (.ttft_ms // 0) > 0 and
         .ttft_ms <= .latency_ms
       ' "$request_events_file" >/dev/null; then
-      matrix_reasons[$matrix_index]="模型、来源、请求类型或延迟不符"
+      matrix_reasons[$matrix_index]="模型、凭证、请求类型或延迟不符"
       matrix_failed=$((matrix_failed + 1))
       continue
     fi
@@ -1635,7 +1843,8 @@ run_target() {
     ! jq -e --argjson expected "$expected_requests" '
       .total == $expected and (.entries | length) == $expected and
       all(.entries[]; .scope == "" and (has("auth_index") | not) and has("cost")) and
-      any(.entries[]; has("executor_type")) and any(.entries[]; has("source"))
+      all(.entries[].execution // {}; (has("generate") or has("selection_id") or has("measurements")) | not) and
+      any(.entries[]; has("executor_type")) and any(.entries[]; has("credential"))
     ' "$account_events_file" >/dev/null; then
     echo "CLIProxyAPI ${host_label} 的 API Key 自助查询范围或响应字段不正确。" >&2
     return 1
@@ -1655,6 +1864,9 @@ run_target() {
     return 1
   fi
   log_step "聚合统计已验证：35 条基础计费记录"
+  assert_token_detail_billing "$port" "$runtime_dir" "$expected_requests"
+  expected_requests=$((expected_requests + 6))
+  log_ok "图像、音频 Token 与缓存 TTL：流式、非流式计费已验证"
 
   log_step "并发限制：SSE 占槽、HTTP 拦截与完成释放"
   assert_concurrency_limit "$port" "$runtime_dir" "$expected_requests"
@@ -1674,6 +1886,9 @@ run_target() {
     expected_requests=$((expected_requests + 2))
   done
 
+  log_step "共享额度：两个 Key 累计消费、统一拦截、单 Key 重置整个池"
+  assert_shared_quota "$port" "$runtime_dir"
+
   management_call GET "$port" "/v0/management/plugins/cpa-key-billing/plugin-logs" >"$runtime_dir/plugin-logs.json"
   if ! jq -e '[.entries[] | select(.level == "info" and (.message | contains("Loaded billing database")))] | length == 1' \
     "$runtime_dir/plugin-logs.json" >/dev/null; then
@@ -1683,11 +1898,12 @@ run_target() {
   log_step "插件启动事件已验证"
   assert_reference_price_billing "$port" "$runtime_dir"
   assert_unpriced_model_policy "$port" "$runtime_dir"
+  assert_credential_connection_test "$port" "$runtime_dir"
 
   kill "$active_pid" >/dev/null 2>&1 || true
   wait "$active_pid" >/dev/null 2>&1 || true
   active_pid=""
-  log_ok "${host_label}：52 个上游请求（含 4 个参考价请求和 1 个未定价请求），1 次并发拦截，6 次模型拦截，4 次凭证路由，2 次凭证拦截，12 次额度拦截"
+  log_ok "${host_label}：61 个上游请求（含 6 个 Token 明细请求、4 个参考价请求、1 个未定价请求和 1 个连接测试），1 次并发拦截，6 次模型拦截，4 次凭证路由，2 次凭证拦截，14 次额度拦截"
 }
 
 log_stage "启动 dummy provider"

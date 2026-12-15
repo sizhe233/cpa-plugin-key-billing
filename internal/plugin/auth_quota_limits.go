@@ -10,21 +10,17 @@ import (
 	"cpa-key-billing/internal/messages"
 )
 
-// quotaMeter says which requests on a credential count against a quota
-// window; the zero meter counts all of them. Windows without a meter cover
-// traffic the plugin cannot tell apart, such as Code Review or an Antigravity
-// model group, and report no usage.
+// quotaMeter selects a credential's requests for a quota window.
+// A nil meter leaves usage unknown; a zero meter counts every model.
 type quotaMeter struct {
-	models billing.ModelMatch
+	Models billing.ModelMatch `json:"models,omitzero"`
 	// Exclusive windows alone meter their models, so windows over every
 	// model leave those models out.
-	exclusive bool
+	Exclusive bool `json:"exclusive,omitempty"`
 }
 
-// codexLimit is one Codex rate limit. The main limit meters every model but
-// those an additional limit meters. Only Spark's additional limit is known to
-// meter a model; other additional limits, and Code Review, whose reviews never
-// pass through CLIProxyAPI, meter traffic the plugin cannot tell apart.
+// Only Spark's additional limit is known to meter a model; other additional limits and Code Review meter
+// traffic the plugin cannot tell apart.
 type codexLimit struct {
 	key, labelPrefix, model string
 }
@@ -47,7 +43,6 @@ func codexAdditionalLimit(name string) codexLimit {
 	return limit
 }
 
-// codexLimitByKey is the limit a window's key names.
 func codexLimitByKey(key string) codexLimit {
 	switch unnamed := codexAdditionalLimit(""); key {
 	case codexMainLimit.key:
@@ -60,8 +55,7 @@ func codexLimitByKey(key string) codexLimit {
 	return codexAdditionalLimit(key)
 }
 
-// reportedLimit gives the label prefix and meter of a window that responses
-// report, by its limit's key. Claude reports only its unified limit.
+// Claude reports only its unified limit.
 func reportedLimit(provider, key string) (string, *quotaMeter) {
 	if provider == "claude" {
 		return "", &quotaMeter{}
@@ -75,21 +69,37 @@ func (limit codexLimit) meter() *quotaMeter {
 	case limit == codexMainLimit:
 		return &quotaMeter{}
 	case limit.model != "":
-		return &quotaMeter{models: billing.ModelMatch{Include: []string{limit.model}}, exclusive: true}
+		return &quotaMeter{Models: billing.ModelMatch{Include: []string{limit.model}}, Exclusive: true}
 	}
 	return nil
 }
 
-// claudeUnifiedLimit keys the 5-hour and weekly windows of Claude's unified
-// limit, which covers every model and is reported on each request.
+// Claude's unified limit covers every model and is reported on each request.
 const claudeUnifiedLimit = "unified"
 
-// claudeModelMeter meters a weekly limit Claude keeps for one model family.
 func claudeModelMeter(family string) *quotaMeter {
-	return &quotaMeter{models: billing.ModelMatch{Include: []string{family}}}
+	return &quotaMeter{Models: billing.ModelMatch{Include: []string{family}}}
 }
 
-// periodSeconds is the length of a period reported by its start and reset.
+func antigravityGroupMeter(label string) *quotaMeter {
+	words := strings.FieldsFunc(strings.ToLower(label), func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+	var models billing.ModelMatch
+	switch strings.Join(words, " ") {
+	case "gemini", "gemini models":
+		// Argon has its own pool.
+		models = billing.ModelMatch{Include: []string{"gemini-"}, Exclude: []string{"gemini-4-argon"}}
+	case "claude gpt", "claude gpt models", "claude and gpt", "claude and gpt models":
+		models.Include = []string{"claude-", "gpt-"}
+	case "gemini 4 argon", "gemini 4 argon models":
+		models.Include = []string{"gemini-4-argon"}
+	default:
+		return nil
+	}
+	return &quotaMeter{Models: models}
+}
+
 func periodSeconds(start, resetAt string) int64 {
 	from, errFrom := time.Parse(time.RFC3339, strings.TrimSpace(start))
 	to, errTo := time.Parse(time.RFC3339, resetAt)
@@ -100,30 +110,21 @@ func periodSeconds(start, resetAt string) int64 {
 }
 
 const (
-	// quotaHistoryRange is how far back an auth file's quota periods are listed.
 	quotaHistoryRange = 30 * 24 * time.Hour
-	// quotaHistoryLookback first reads the reports of one more week, the
-	// longest window providers report on requests, so that a period running at
-	// the start of a range is usually read whole at once.
+	// Read one more week, the longest reported window, so a period running at the start of the range is read whole.
 	quotaHistoryLookback = 7 * 24 * time.Hour
 )
 
-// quotaCredential is the credential whose requests quota windows meter: an
-// auth file under the provider its quota belongs to.
 type quotaCredential struct {
 	authIndex, provider string
 }
 
-// quotaWindowHistory is a metered window with the periods its reports divide it into.
 type quotaWindowHistory struct {
 	row     quotaRow
 	periods []billing.QuotaWindowPeriod
 }
 
-// quotaWindowHistories reconstructs, main limits first, the periods of each
-// metered window that the credential's requests reported from from until now.
-// A response reports only the windows of the limit it used, so a window it
-// leaves out is unchanged rather than gone.
+// A response reports only the windows of the limit it used, so a window it leaves out is unchanged, not gone.
 func (a *App) quotaWindowHistories(credential quotaCredential, from, now time.Time) ([]quotaWindowHistory, error) {
 	windows, err := a.store.QuotaWindowHistories(credential.authIndex, credential.provider, from, now)
 	if err != nil {
@@ -141,7 +142,7 @@ func (a *App) quotaWindowHistories(credential quotaCredential, from, now time.Ti
 			report.Plan = codexPlanLabel(report.Plan)
 			reports[i] = report
 		}
-		row := quotaWindow{Seconds: window.Seconds, meter: meter}.row(window.LimitKey, labelPrefix)
+		row := quotaWindow{Seconds: window.Seconds, Meter: meter}.row(window.LimitKey, labelPrefix)
 		length := time.Duration(window.Seconds) * time.Second
 		histories = append(histories, quotaWindowHistory{row: row, periods: billing.QuotaWindowPeriods(length, reports, now)})
 	}
@@ -149,8 +150,6 @@ func (a *App) quotaWindowHistories(credential quotaCredential, from, now time.Ti
 	return histories, nil
 }
 
-// compareQuotaWindows orders the limits over every model before additional
-// ones, and each limit's windows from shortest to longest.
 func compareQuotaWindows(left, right quotaRow) int {
 	rank := func(row quotaRow) int {
 		if row.LimitKey == codexMainLimit.key || row.LimitKey == claudeUnifiedLimit {
@@ -159,12 +158,10 @@ func compareQuotaWindows(left, right quotaRow) int {
 		return 1
 	}
 	return cmp.Or(cmp.Compare(rank(left), rank(right)), strings.Compare(left.LimitKey, right.LimitKey),
-		cmp.Compare(left.windowSeconds, right.windowSeconds))
+		cmp.Compare(left.WindowSeconds, right.WindowSeconds))
 }
 
-// completeQuotaHistories reconstructs the windows' periods that run after
-// from, each whole: when one began before the reports read so far, they are
-// read again from its start, so resets before from still place it.
+// A period that began before from is read again from its start, so earlier resets still place it.
 func (a *App) completeQuotaHistories(credential quotaCredential, from, now time.Time) ([]quotaWindowHistory, error) {
 	start := from.Add(-quotaHistoryLookback)
 	for {
@@ -187,15 +184,18 @@ func (a *App) completeQuotaHistories(credential quotaCredential, from, now time.
 }
 
 func (row quotaRow) sameWindow(other quotaRow) bool {
-	return row.LimitKey == other.LimitKey && row.windowSeconds == other.windowSeconds
+	return row.LimitKey == other.LimitKey && row.WindowSeconds == other.WindowSeconds
 }
 
-// currentPeriod is the period a metered row reports on: the period of the
-// window's history that ends at the row's reset time, or else the one the
-// reset time declares.
-func (row quotaRow) currentPeriod(histories []quotaWindowHistory) (billing.QuotaWindowPeriod, bool) {
+// Once the reset has passed, the window has reported no period since.
+func (row quotaRow) periodReset(now time.Time) (time.Time, bool) {
 	resetAt, err := time.Parse(time.RFC3339, row.ResetAt)
-	if row.meter == nil || row.windowSeconds <= 0 || err != nil {
+	return resetAt, row.Meter != nil && row.WindowSeconds > 0 && err == nil && resetAt.After(now)
+}
+
+func (row quotaRow) currentPeriod(histories []quotaWindowHistory, now time.Time) (billing.QuotaWindowPeriod, bool) {
+	resetAt, ok := row.periodReset(now)
+	if !ok {
 		return billing.QuotaWindowPeriod{}, false
 	}
 	for _, history := range histories {
@@ -205,20 +205,15 @@ func (row quotaRow) currentPeriod(histories []quotaWindowHistory) (billing.Quota
 			}
 		}
 	}
-	return billing.QuotaWindowPeriod{Start: resetAt.Add(-time.Duration(row.windowSeconds) * time.Second), ResetAt: resetAt}, true
+	return billing.QuotaWindowPeriod{Start: resetAt.Add(-time.Duration(row.WindowSeconds) * time.Second), ResetAt: resetAt}, true
 }
 
-// usageQuery selects the requests a period of the row's window covers,
-// through now or the period's end.
 func (row quotaRow) usageQuery(credential quotaCredential, period billing.QuotaWindowPeriod, now time.Time, exclusive []string) billing.UsageQuery {
 	end := period.End
 	if end.IsZero() {
 		end = now
-		if !period.ResetAt.IsZero() && period.ResetAt.Before(now) {
-			end = period.ResetAt
-		}
 	}
-	models := row.meter.models
+	models := row.Meter.Models
 	if len(models.Include) == 0 {
 		models.Exclude = exclusive
 	}
@@ -228,16 +223,14 @@ func (row quotaRow) usageQuery(credential quotaCredential, period billing.QuotaW
 func exclusiveModels(rows []quotaRow) []string {
 	var models []string
 	for _, row := range rows {
-		if row.meter != nil && row.meter.exclusive {
-			models = append(models, row.meter.models.Include...)
+		if row.Meter != nil && row.Meter.Exclusive {
+			models = append(models, row.Meter.Models.Include...)
 		}
 	}
 	return models
 }
 
-// attachQuotaUsage reports what each metered window of quotas consumed in its
-// current period. A scope limits usage to one API key.
-func (a *App) attachQuotaUsage(scope string, quotas map[quotaCredential]*authQuotaResponse) error {
+func (a *App) attachQuotaUsage(scope string, quotas map[quotaCredential]*authFileQuota) error {
 	now := a.store.Now()
 	var queries []billing.UsageQuery
 	var rows []*quotaRow
@@ -245,8 +238,8 @@ func (a *App) attachQuotaUsage(scope string, quotas map[quotaCredential]*authQuo
 		// The windows that requests report take their current periods from history.
 		from := now
 		for _, row := range quota.Quota {
-			if resetAt, err := time.Parse(time.RFC3339, row.ResetAt); err == nil && row.LimitKey != "" && row.meter != nil {
-				if start := resetAt.Add(-time.Duration(row.windowSeconds) * time.Second); start.Before(from) {
+			if resetAt, ok := row.periodReset(now); ok && row.LimitKey != "" {
+				if start := resetAt.Add(-time.Duration(row.WindowSeconds) * time.Second); start.Before(from) {
 					from = start
 				}
 			}
@@ -260,7 +253,7 @@ func (a *App) attachQuotaUsage(scope string, quotas map[quotaCredential]*authQuo
 		}
 		exclusive := exclusiveModels(quota.Quota)
 		for i := range quota.Quota {
-			if period, ok := quota.Quota[i].currentPeriod(histories); ok {
+			if period, ok := quota.Quota[i].currentPeriod(histories, now); ok {
 				queries = append(queries, quota.Quota[i].usageQuery(credential, period, now, exclusive))
 				rows = append(rows, &quota.Quota[i])
 			}
@@ -286,7 +279,6 @@ type authFileHistoryResponse struct {
 	Windows []quotaWindowView            `json:"windows"`
 }
 
-// quotaWindowView lists a window's periods, newest first.
 type quotaWindowView struct {
 	Label        string            `json:"label"`
 	LabelMessage messages.Message  `json:"label_message,omitzero"`
@@ -294,8 +286,6 @@ type quotaWindowView struct {
 	Periods      []quotaPeriodView `json:"periods"`
 }
 
-// quotaPeriodView lists its usage as totals; UsageQuery breaks it down by
-// model on request.
 type quotaPeriodView struct {
 	Start       time.Time              `json:"start"`
 	End         time.Time              `json:"end,omitzero"`
@@ -307,9 +297,7 @@ type quotaPeriodView struct {
 	UsageQuery  billing.UsageQuery     `json:"usage_query"`
 }
 
-// readAuthFileHistory lists an auth file's usage over the last 30 days and the
-// periods of its metered quota windows that ran in them, each with its whole
-// usage, even from before. A scope limits usage to one API key.
+// Each listed period carries its whole usage, even from before the 30 days.
 func (a *App) readAuthFileHistory(credential quotaCredential, scope string) (authFileHistoryResponse, error) {
 	now := a.store.Now()
 	response := authFileHistoryResponse{From: now.Add(-quotaHistoryRange), To: now, Windows: []quotaWindowView{}}

@@ -2,23 +2,18 @@ package billing
 
 import "time"
 
-type AnalysisTrendPoint struct {
-	Time  time.Time `json:"time"`
-	Value float64   `json:"value"`
-}
-
+// Each series holds one value per hour, counted from Start.
 type AnalysisTrends struct {
-	Requests            []AnalysisTrendPoint `json:"requests"`
-	TotalTokens         []AnalysisTrendPoint `json:"total_tokens"`
-	UncachedInputTokens []AnalysisTrendPoint `json:"input_tokens"`
-	OutputTokens        []AnalysisTrendPoint `json:"output_tokens"`
-	CacheReadTokens     []AnalysisTrendPoint `json:"cache_read_tokens"`
-	CacheWriteTokens    []AnalysisTrendPoint `json:"cache_write_tokens"`
-	CacheRate           []AnalysisTrendPoint `json:"cache_rate"`
-	TotalCost           []AnalysisTrendPoint `json:"total_cost"`
+	Start               time.Time `json:"start"`
+	Requests            []float64 `json:"requests"`
+	TotalTokens         []float64 `json:"total_tokens"`
+	UncachedInputTokens []float64 `json:"input_tokens"`
+	OutputTokens        []float64 `json:"output_tokens"`
+	CacheReadTokens     []float64 `json:"cache_read_tokens"`
+	CacheWriteTokens    []float64 `json:"cache_write_tokens"`
+	TotalCost           []float64 `json:"total_cost"`
 }
 
-// Costs and ChargedIn are as in CredentialUsageStats.
 type AnalysisComposition struct {
 	Key              string   `json:"key"`
 	Label            string   `json:"label"`
@@ -32,17 +27,16 @@ type AnalysisComposition struct {
 	CostUSD          float64  `json:"cost_usd"`
 	ChargedIn        Currency `json:"charged_in,omitempty"`
 	Percent          float64  `json:"percent"`
-	// Filter names a source row in usage queries without revealing it.
+	// Filter names a credential row in usage queries without revealing it.
 	Filter string `json:"filter,omitempty"`
 }
 
 type UsageDistribution struct {
-	APIKeys []AnalysisComposition `json:"api_keys"`
-	Models  []AnalysisComposition `json:"models"`
-	Sources []AnalysisComposition `json:"sources"`
+	APIKeys     []AnalysisComposition `json:"api_keys"`
+	Models      []AnalysisComposition `json:"models"`
+	Credentials []AnalysisComposition `json:"credentials"`
 }
 
-// Costs and ChargedIn are as in CredentialUsageStats; the cost trend shares them.
 type AnalysisCostSummary struct {
 	TotalUSD      float64  `json:"total_usd"`
 	InputUSD      float64  `json:"input_usd"`
@@ -72,9 +66,7 @@ type AnalysisView struct {
 	UsageDistribution UsageDistribution `json:"usage_distribution"`
 }
 
-// SpeedStats summarizes TPS as the request list measures it: output tokens of
-// successful, fully accounted requests over total latency. Interpolated
-// quantiles are zero without samples.
+// SpeedStats measures TPS as output tokens of successful, fully accounted requests over total latency.
 type SpeedStats struct {
 	Samples int     `json:"samples"`
 	P10     float64 `json:"p10"`
@@ -104,8 +96,8 @@ func (s *Store) Analysis(query RequestEventQuery) (AnalysisView, error) {
 	if view.UsageDistribution.Models == nil {
 		view.UsageDistribution.Models = []AnalysisComposition{}
 	}
-	if view.UsageDistribution.Sources == nil {
-		view.UsageDistribution.Sources = []AnalysisComposition{}
+	if view.UsageDistribution.Credentials == nil {
+		view.UsageDistribution.Credentials = []AnalysisComposition{}
 	}
 	return view, err
 }

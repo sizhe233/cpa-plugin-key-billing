@@ -53,11 +53,134 @@ func migrateSchema(tx *sql.Tx, version int, storedHeaders StoredQuotaHeaders) er
 	if version <= 22 {
 		steps = append(steps, migrateCredentialNotes)
 	}
-	steps = append(steps, migrateCurrencies)
+	if version <= 23 {
+		steps = append(steps, migrateCurrencies)
+	}
+	if version <= 24 {
+		steps = append(steps, migrateSharedQuotas)
+	}
+	if version <= 25 {
+		steps = append(steps, migrateQuotaQueries)
+	}
+	if version <= 26 {
+		steps = append(steps, migrateEffectiveServiceTier)
+	}
+	if version <= 27 {
+		steps = append(steps, migrateReferenceLabs)
+	}
+	if version <= 28 {
+		steps = append(steps, migrateCredentialTestModels)
+	}
+	if version <= 29 {
+		steps = append(steps, migrateTokenDetails)
+	}
+	steps = append(steps, migrateAudioTokenDetails)
 	for _, step := range steps {
 		if err := step(tx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Schema 31 adds audio token pricing; a cleared hash makes the next sync reparse stored catalogs while prices stay usable.
+func migrateAudioTokenDetails(tx *sql.Tx) error {
+	if _, err := tx.Exec(`
+		ALTER TABLE prices ADD COLUMN audio_input_per_1m REAL;
+		ALTER TABLE prices ADD COLUMN audio_cache_read_per_1m REAL;
+		ALTER TABLE prices ADD COLUMN audio_output_per_1m REAL;
+		ALTER TABLE request_events ADD COLUMN audio_input_tokens INTEGER;
+		ALTER TABLE request_events ADD COLUMN audio_cache_read_tokens INTEGER;
+		ALTER TABLE request_events ADD COLUMN audio_output_tokens INTEGER;
+		ALTER TABLE request_events ADD COLUMN audio_input_cost REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN audio_cache_read_cost REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN audio_output_cost REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN applied_audio_input_per_1m REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN applied_audio_cache_read_per_1m REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN applied_audio_output_per_1m REAL NOT NULL DEFAULT 0;
+		UPDATE reference_prices_metadata SET content_hash = '';
+	`); err != nil {
+		return fmt.Errorf("Add audio token detail pricing: %w", err)
+	}
+	return nil
+}
+
+func migrateTokenDetails(tx *sql.Tx) error {
+	if _, err := tx.Exec(`
+        ALTER TABLE prices ADD COLUMN image_input_per_1m REAL;
+        ALTER TABLE prices ADD COLUMN image_cache_read_per_1m REAL;
+        ALTER TABLE prices ADD COLUMN image_output_per_1m REAL;
+        ALTER TABLE request_events ADD COLUMN cache_write_5m_tokens INTEGER;
+        ALTER TABLE request_events ADD COLUMN cache_write_1h_tokens INTEGER;
+        ALTER TABLE request_events ADD COLUMN image_input_tokens INTEGER;
+        ALTER TABLE request_events ADD COLUMN image_cache_read_tokens INTEGER;
+        ALTER TABLE request_events ADD COLUMN image_output_tokens INTEGER;
+        ALTER TABLE request_events ADD COLUMN cache_write_1h_cost REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN image_input_cost REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN image_cache_read_cost REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN image_output_cost REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN applied_cache_write_1h_per_1m REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN applied_image_input_per_1m REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN applied_image_cache_read_per_1m REAL NOT NULL DEFAULT 0;
+        ALTER TABLE request_events ADD COLUMN applied_image_output_per_1m REAL NOT NULL DEFAULT 0;
+    `); err != nil {
+		return fmt.Errorf("Add token detail pricing: %w", err)
+	}
+	return nil
+}
+
+func migrateCredentialTestModels(tx *sql.Tx) error {
+	if _, err := tx.Exec(credentialTestModelsTable); err != nil {
+		return fmt.Errorf("Add credential test models: %w", err)
+	}
+	return nil
+}
+
+// Schema 28 adds reference labs; a cleared hash makes the next sync refill them while stored prices stay usable.
+func migrateReferenceLabs(tx *sql.Tx) error {
+	if _, err := tx.Exec(`
+        ALTER TABLE reference_prices RENAME TO reference_prices_v27;
+        CREATE TABLE reference_prices (
+            provider_id  TEXT    NOT NULL,
+            model_id     TEXT    NOT NULL,
+            match_key    TEXT    NOT NULL,
+            is_canonical INTEGER NOT NULL,
+            lab_id       TEXT    NOT NULL DEFAULT '',
+            lab_name     TEXT    NOT NULL DEFAULT '',
+            rates_json   TEXT,
+            PRIMARY KEY (provider_id, model_id)
+        );
+        INSERT INTO reference_prices(provider_id, model_id, match_key, is_canonical, rates_json)
+            SELECT provider_id, model_id, match_key, is_canonical, rates_json FROM reference_prices_v27;
+        DROP TABLE reference_prices_v27;
+        UPDATE reference_prices_metadata SET content_hash = '';
+    `); err != nil {
+		return fmt.Errorf("Add reference model labs: %w", err)
+	}
+	return nil
+}
+
+// Rows recorded before schema 27 carry no outbound service tier.
+func migrateEffectiveServiceTier(tx *sql.Tx) error {
+	if _, err := tx.Exec("ALTER TABLE request_events ADD COLUMN effective_service_tier TEXT"); err != nil {
+		return fmt.Errorf("Add request event outbound service tier: %w", err)
+	}
+	return nil
+}
+
+func migrateQuotaQueries(tx *sql.Tx) error {
+	if _, err := tx.Exec(quotaQueriesTable); err != nil {
+		return fmt.Errorf("Add quota queries: %w", err)
+	}
+	return nil
+}
+
+func migrateSharedQuotas(tx *sql.Tx) error {
+	_, err := tx.Exec(`
+		ALTER TABLE plans ADD COLUMN shared_quota INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE plans ADD COLUMN cycles_json TEXT NOT NULL DEFAULT '{}';`)
+	if err != nil {
+		return fmt.Errorf("Add shared subscription quotas: %w", err)
 	}
 	return nil
 }
@@ -154,9 +277,7 @@ func migrateClientHeaders(tx *sql.Tx) error {
 	return nil
 }
 
-// Schema 20 moves the quota headers stored with each request into the reports
-// they make, which are read without decoding headers. Headers that report
-// nothing under the current rules leave no report.
+// Schema 20 turns stored quota headers into reports; headers that report nothing leave none.
 func migrateQuotaReports(tx *sql.Tx, storedHeaders StoredQuotaHeaders) error {
 	if _, err := tx.Exec(quotaReportTables); err != nil {
 		return fmt.Errorf("Create quota report tables: %w", err)
@@ -337,7 +458,6 @@ func migrateModelPricing(tx *sql.Tx) error {
 	return err
 }
 
-// migrateModelGroups converts the v10 model-access tables into route bindings.
 func migrateModelGroups(tx *sql.Tx) error {
 	if _, err := tx.Exec(`CREATE TABLE routes (
 			position INTEGER PRIMARY KEY,
@@ -629,7 +749,8 @@ func migrateQuotaWindows(tx *sql.Tx) error {
 		if cycle != (billing.QuotaCycle{}) {
 			key.Cycles["default"] = cycle
 		}
-		if err := key.ValidateCycles(plans[key.PlanID]); err != nil {
+		plan := plans[key.PlanID]
+		if err := key.ValidateCycles(&plan); err != nil {
 			rows.Close()
 			return fmt.Errorf("Migrate quota cycles: %w", err)
 		}

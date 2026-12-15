@@ -34,8 +34,7 @@ func TestConfigureLoadsTheDocumentBehindTheNewPath(t *testing.T) {
 		}
 	})
 
-	// Reconfiguring to the same path must not reopen the database, or every
-	// plugin.reconfigure would drop the working set and reload it.
+	// Reconfiguring to the same path must not reopen the database.
 	if errConfigure := store.Configure(cfg); errConfigure != nil {
 		t.Fatalf("Configure (same path) error = %v", errConfigure)
 	}
@@ -55,8 +54,6 @@ func TestConfigureLoadsTheDocumentBehindTheNewPath(t *testing.T) {
 	})
 }
 
-// A path that cannot be opened must leave the live one alone: starting empty
-// there would silently discard the real record once someone fixes the path.
 func TestConfigureKeepsTheLiveDocumentWhenTheNewPathFails(t *testing.T) {
 	repo := &memoryRepository{state: NewState()}
 	store := NewStore(func(path string) (Repository, error) {
@@ -85,9 +82,6 @@ func TestConfigureKeepsTheLiveDocumentWhenTheNewPathFails(t *testing.T) {
 	}
 }
 
-// Closing is where the write-ahead log is folded back into the database, so a
-// failure there is the operator's warning that the tail of the record may exist
-// only beside it. A reconfigure has the incoming database to record that in.
 func TestReconfigureReportsADatabaseThatFailsToClose(t *testing.T) {
 	repos := []Repository{
 		&memoryRepository{state: NewState(), closeFail: errors.New("磁盘已满")},
@@ -176,7 +170,7 @@ func TestConfigurationWriteFailureKeepsState(t *testing.T) {
 		{"concurrency", func(s *Store) error { return s.SetConcurrencyLimit("key", 1) }},
 		{"sync", func(s *Store) error { _, err := s.SyncKeys([]string{"sk-test-sync-0001"}, false); return err }},
 		{"edit windows", func(s *Store) error {
-			windows := s.Plans()[0].Windows
+			windows := s.PlanViews()[0].Windows
 			windows[0].PeriodSeconds = 7200
 			_, err := s.UpdatePlanWithBindings(PlanPatch{ID: "p", Windows: &windows}, nil)
 			return err
@@ -197,14 +191,16 @@ func TestConfigurationWriteFailureKeepsState(t *testing.T) {
 			store.now = func() time.Time { return now }
 			store.ReplaceAll(func(state *State) {
 				window := QuotaWindow{ID: "default", Name: "额度", Amount: 10, PeriodSeconds: 3600, CycleAnchorAt: now.Add(time.Hour)}
-				state.Plans = []Plan{{ID: "p", Currency: USD, Windows: []QuotaWindow{window}}}
+				state.Plans = []Plan{{ID: "p", Currency: USD, SharedQuota: true, Windows: []QuotaWindow{window}}}
 				cycle := window.newCycle("p", now)
 				cycle.Spending.USD = 5
+				state.Plans[0].Cycles = QuotaCycles{"default": cycle}
 				state.Routes = []Route{{ID: "r", Name: "r", Rule: RouteRule{DeniedModels: []string{"gpt"}, DeniedCredentialIDs: []string{CredentialFingerprint("dummy")}}}, {ID: "keep", Name: "keep"}}
 				state.Keys["key"] = &KeyState{Preview: "unknown", InConfig: true, PlanID: "p",
 					Cycles:        map[string]QuotaCycle{"default": cycle},
 					RouteBindings: RouteBindings{RouteIDs: []string{"r", "keep"}}}
 			})
+			beforePool := store.PlanViews()[0].Cycles["default"]
 			before, err := json.Marshal(store.state)
 			if err != nil {
 				t.Fatal(err)
@@ -217,7 +213,7 @@ func TestConfigurationWriteFailureKeepsState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(before) != string(after) {
+			if string(before) != string(after) || store.PlanViews()[0].Cycles["default"] != beforePool {
 				t.Fatal("failed edit changed the live state")
 			}
 			if !store.dirty.empty() {

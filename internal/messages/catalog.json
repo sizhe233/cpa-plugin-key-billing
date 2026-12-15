@@ -211,10 +211,6 @@
     "key": "backend.the_subscription_plan_bound_to_this_api_key_does_not_exist",
     "formats": []
   },
-  "Invalid quota cycle data for this API key": {
-    "key": "backend.invalid_quota_cycle_data_for_this_api_key",
-    "formats": []
-  },
   "Reference price provider ID and model ID are required": {
     "key": "backend.reference_price_provider_id_and_model_id_are_required",
     "formats": []
@@ -359,10 +355,6 @@
     "key": "backend.claude_reset_unconfirmed",
     "formats": []
   },
-  "This CLIProxyAPI version does not support reading auth files": {
-    "key": "backend.this_cliproxyapi_version_does_not_support_reading_auth_files",
-    "formats": []
-  },
   "Read auth file list: %w": {
     "key": "backend.read_auth_file_list_value",
     "formats": [
@@ -419,19 +411,18 @@
       "%s"
     ]
   },
-  "Parse quota response: %w": {
-    "key": "backend.parse_quota_response_value",
-    "formats": [
-      "%v"
-    ]
-  },
   "Upstream returned HTTP %d: Credentials are invalid or expired": {
     "key": "backend.upstream_credentials_invalid",
-    "formats": ["%d"]
+    "formats": [
+      "%d"
+    ]
   },
   "Upstream returned HTTP %d: Credentials are invalid or expired: %s": {
     "key": "backend.upstream_credentials_invalid_detail",
-    "formats": ["%d", "%s"]
+    "formats": [
+      "%d",
+      "%s"
+    ]
   },
   "Upstream returned HTTP %d: %s": {
     "key": "backend.upstream_returned_http_value_value",
@@ -554,12 +545,6 @@
       "%q"
     ]
   },
-  "No upstream credentials match %q": {
-    "key": "backend.no_credentials_match",
-    "formats": [
-      "%q"
-    ]
-  },
   "Configured credential %s": {
     "key": "backend.configured_credential_value",
     "formats": [
@@ -611,5 +596,38 @@
   "Cleanup age must be an integer from 0 to 106751": {
     "key": "backend.cleanup_age_must_be_an_integer",
     "formats": []
+  },
+  "Shared quotas require a shared reset schedule": {
+    "key": "backend.shared_quotas_require_a_shared_reset_schedule",
+    "formats": []
+  },
+  "This subscription plan does not share quota": {
+    "key": "backend.this_subscription_plan_does_not_share_quota",
+    "formats": []
+  },
+  "Invalid quota cycle data": {
+    "key": "backend.invalid_quota_cycle_data",
+    "formats": []
+  },
+  "Invalid credential identifier": {
+    "key": "backend.invalid_credential_identifier",
+    "formats": []
+  },
+  "This credential serves no models": {
+    "key": "backend.this_credential_serves_no_models",
+    "formats": []
+  },
+  "Test model %s is not served by this credential": {
+    "key": "backend.test_model_value_is_not_served_by_this_credential",
+    "formats": [
+      "%s"
+    ]
+  },
+  "Connection test with %s failed: %s": {
+    "key": "backend.connection_test_with_value_failed_value",
+    "formats": [
+      "%s",
+      "%s"
+    ]
   }
 }

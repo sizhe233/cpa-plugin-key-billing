@@ -1,7 +1,10 @@
 package sqlite
 
 import (
+	"maps"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,10 +14,11 @@ import (
 var eventStart = time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
 
 func requestEvent(scope string, at time.Time) billing.RequestEvent {
+	outboundTier := "default"
 	return billing.RequestEvent{
 		At: at, Scope: scope, AuthIndex: "auth-codex", ExecutorType: "CodexExecutor",
 		Provider: "codex", Account: "ops@example.com",
-		ReasoningEffort: "high", ServiceTier: "auto", ResponseServiceTier: "priority",
+		ReasoningEffort: "high", ServiceTier: "auto", EffectiveServiceTier: &outboundTier, ResponseServiceTier: "priority",
 		UpstreamModel: "gpt-5.5", ResponseModel: "gpt-5.6-luna", BillingModel: "gpt-5.5",
 		LatencyMS: 1500, TTFTMS: 250,
 		AccountingQuality: billing.TokenAccountingComplete, PriceSource: billing.PriceSourceCustom,
@@ -25,8 +29,7 @@ func requestEvent(scope string, at time.Time) billing.RequestEvent {
 	}
 }
 
-// requestEventDatabase holds four normal events for Alice and two failed events
-// for Bob.
+// Four normal events for Alice and two failed ones for Bob.
 func requestEventDatabase(t *testing.T) (*DB, *billing.State) {
 	t.Helper()
 	database := openTestDB(t)
@@ -53,6 +56,159 @@ func mustQueryRequestEvents(t *testing.T, database *DB, query billing.RequestEve
 		t.Fatalf("RequestEvents error = %v", err)
 	}
 	return view
+}
+
+func TestHasRequestEventUsesItsIndexAndKeepsHistory(t *testing.T) {
+	database, state := requestEventDatabase(t)
+	checkIndex := func(database *DB) {
+		t.Helper()
+		var columns int
+		if err := database.db.QueryRow("SELECT count(*) FROM pragma_index_info('request_events_request_id')").Scan(&columns); err != nil || columns != 1 {
+			t.Fatalf("request_events_request_id columns = %d, err = %v, want 1", columns, err)
+		}
+		rows, err := database.db.Query("EXPLAIN QUERY PLAN "+hasRequestEventSQL, "execution", "scope-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var plan strings.Builder
+		var indexedSearch, tableScan bool
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+			trimmed := strings.TrimSpace(detail)
+			if strings.Contains(trimmed, "request_events") {
+				if strings.HasPrefix(trimmed, "SEARCH ") && strings.Contains(trimmed, "request_events_request_id") {
+					indexedSearch = true
+				}
+				if strings.HasPrefix(trimmed, "SCAN ") {
+					tableScan = true
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !indexedSearch || tableScan {
+			t.Fatalf("query plan = %s", plan.String())
+		}
+	}
+	checkIndex(database)
+
+	execution := func(scope, traceID string) billing.RequestEvent {
+		event := requestEvent(scope, eventStart)
+		event.Execution = &billing.ExecutionMetadata{RequestID: "execution", TraceID: traceID}
+		return event
+	}
+	mustSave(t, database, state, billing.Changes{
+		NormalRequestEvents: []billing.RequestEvent{execution("scope-a", "trace"), execution("scope-a", "trace")},
+		RequestErrorEvents:  []billing.RequestErrorEvent{{Event: execution("scope-b", "trace")}},
+	})
+	// Databases written before the current index may hold the older covering index, duplicates, and malformed metadata.
+	if _, err := database.db.Exec(`DROP INDEX request_events_request_id;
+		CREATE INDEX request_events_request_id ON request_events(` + eventRequestIDSQL + `, scope);
+		UPDATE request_events SET execution_json = 'not json' WHERE id = 1;
+		UPDATE request_events SET execution_json = '' WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database = openDatabase(t, database.path)
+	if count, err := database.requestEventCount(); err != nil || count != 9 {
+		t.Fatalf("request events = %d, err = %v, want all 9 kept", count, err)
+	}
+	for _, test := range []struct {
+		scope, requestID string
+		want             bool
+	}{
+		{"scope-a", "execution", true}, {"scope-b", "execution", true}, {"", "execution", false},
+		{"scope-c", "execution", false}, {"scope-a", "trace", false}, {"scope-a", "other", false},
+	} {
+		if got, err := database.HasRequestEvent(test.scope, test.requestID); err != nil || got != test.want {
+			t.Fatalf("HasRequestEvent(%q, %q) = %v, %v", test.scope, test.requestID, got, err)
+		}
+	}
+	checkIndex(database)
+
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.HasRequestEvent("scope-a", "execution"); err == nil {
+		t.Fatal("HasRequestEvent succeeded on a closed database")
+	} else if strings.Contains(err.Error(), "scope-a") || strings.Contains(err.Error(), "execution") || strings.Contains(err.Error(), database.path) {
+		t.Fatalf("HasRequestEvent leaked details in error: %v", err)
+	}
+}
+
+func TestRedeliveredUsageAfterRestartIsNotChargedAgain(t *testing.T) {
+	const apiKey = "sk-dummy-redelivery-0001"
+	scope, now := billing.CallerScope(apiKey), time.Now()
+	cfg := billing.DefaultConfig()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.db")
+	open := func() *billing.Store {
+		store := billing.NewStore(func(path string) (billing.Repository, error) { return Open(path, nil) }, nil)
+		t.Cleanup(store.Close)
+		if err := store.Configure(cfg); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	event := billing.UsageEvent{
+		Execution: billing.ExecutionMetadata{RequestID: "execution", TraceID: "trace"},
+		Scope:     scope, KeyPreview: billing.PreviewKey(apiKey), UpstreamModel: "gpt-5.5", RequestedAt: now,
+		Breakdown: billing.TokenBreakdown{Quality: billing.TokenAccountingComplete, TotalTokens: 1000,
+			Input: billing.TokenInputBreakdown{TotalTokens: 1000, UncachedTokens: 1000}},
+	}
+	stored := func() billing.QuotaCycle {
+		database := openDatabase(t, cfg.StateFile)
+		defer database.Close()
+		if count, err := database.requestEventCount(); err != nil || count != 1 {
+			t.Fatalf("request events = %d, err = %v, want 1", count, err)
+		}
+		for _, cycle := range mustLoad(t, database).State.Keys[scope].Cycles {
+			return cycle
+		}
+		t.Fatal("the key has no quota cycle")
+		return billing.QuotaCycle{}
+	}
+
+	store := open()
+	if _, err := store.UpsertPrice(billing.CustomPrice{ModelID: "gpt-5.5", Currency: billing.USD, PriceRates: billing.PriceRates{InputPer1M: 1, OutputPer1M: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SyncKeys([]string{apiKey}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreatePlanWithBindings(billing.Plan{ID: "p", Name: "Plan", Currency: billing.USD,
+		Windows: []billing.QuotaWindow{{Name: "额度", Amount: 5, PeriodSeconds: 86400}}}, []string{scope}); err != nil {
+		t.Fatal(err)
+	}
+	store.Authorize(scope, now)
+	if err := store.RecordUsage(event); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	first := stored()
+	if first.Spending.USD != 0.001 || first.UsedRequests != 1 || first.UsedTokens != 1000 {
+		t.Fatalf("charged cycle = %+v", first)
+	}
+
+	store = open()
+	if err := store.RecordUsage(event); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUsageError(event, billing.RequestError{StatusCode: 502}); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	if again := stored(); again != first {
+		t.Fatalf("redelivery changed the cycle: %+v, want %+v", again, first)
+	}
 }
 
 func TestRequestEventsPageOverTheWholeMatch(t *testing.T) {
@@ -118,19 +274,19 @@ func TestRequestEventFieldAndTimeFilters(t *testing.T) {
 	mustSave(t, database, state, billing.Changes{ConfigCredentials: true, NormalRequestEvents: []billing.RequestEvent{entry}})
 
 	query := billing.RequestEventQuery{
-		KeyScope: "scope-b", Model: "team/gpt-5.6-sol", Source: "xAI Team · xai-du…0001",
+		KeyScope: "scope-b", Model: "team/gpt-5.6-sol", Credential: "xAI Team · xai-du…0001",
 		From: eventStart.Add(6 * time.Minute), To: eventStart.Add(7 * time.Minute), IncludeFilters: true,
 	}
 	view := mustQueryRequestEvents(t, database, query)
 	if view.Total != 1 || len(view.Entries) != 1 || !view.Entries[0].At.Equal(entry.At) {
 		t.Fatalf("view = %+v, want the one exact field and time match", view.Entries)
 	}
-	if view.Filters == nil || len(view.Filters.Models) != 1 || len(view.Filters.Sources) != 1 {
+	if view.Filters == nil || len(view.Filters.Models) != 1 || len(view.Filters.Credentials) != 1 {
 		t.Fatalf("filter options = %+v", view.Filters)
 	}
-	query.Source = "XAI TEAM · xai-du…0001"
+	query.Credential = "XAI TEAM · xai-du…0001"
 	if view := mustQueryRequestEvents(t, database, query); view.Total != 0 {
-		t.Fatal("source filter no longer uses exact matching")
+		t.Fatal("credential filter no longer uses exact matching")
 	}
 
 	if outside := mustQueryRequestEvents(t, database, billing.RequestEventQuery{
@@ -146,7 +302,7 @@ func TestRequestEventFieldAndTimeFilters(t *testing.T) {
 		Model: entry.UpstreamModel, From: entry.At, To: entry.At.Add(time.Minute), IncludeFilters: true,
 	})
 	if view.Total != 1 || len(view.Entries) != 1 || len(view.Filters.Models) != 1 || view.Filters.Models[0] != entry.UpstreamModel ||
-		view.Entries[0].Source != "xai · xai-du…0001" {
+		view.Entries[0].Credential != "xai · xai-du…0001" {
 		t.Fatalf("upstream model filter = %+v", view)
 	}
 }
@@ -169,9 +325,9 @@ func TestRequestEventAccountChangesPreserveHistory(t *testing.T) {
 	if view := mustQueryRequestEvents(t, database, billing.RequestEventQuery{SnapshotID: &original.SnapshotID}); !reflect.DeepEqual(view.Entries, original.Entries) {
 		t.Fatal("later usage changed historical events")
 	}
-	wantSources := make(map[string]int64)
+	wantCredentials := make(map[string]int64)
 	for _, test := range []struct {
-		source              string
+		credential          string
 		requests, failed    int
 		endpoint, transport string
 		stream              *bool
@@ -180,11 +336,11 @@ func TestRequestEventAccountChangesPreserveHistory(t *testing.T) {
 		{"codex · new@example.com", 1, 1, "/v1/messages", "http", &nonStreaming},
 		{"dummy · new@example.com", 1, 1, "/v1/responses", "websocket", &streaming},
 	} {
-		wantSources[test.source] = int64(test.requests)
-		query := billing.RequestEventQuery{Source: test.source,
+		wantCredentials[test.credential] = int64(test.requests)
+		query := billing.RequestEventQuery{Credential: test.credential,
 			IncludeFilters: true, From: eventStart, To: eventStart.Add(time.Hour)}
 		view := mustQueryRequestEvents(t, database, query)
-		if view.Total != test.requests || view.Statuses.Failed != test.failed || len(view.Filters.Sources) != 3 {
+		if view.Total != test.requests || view.Statuses.Failed != test.failed || len(view.Filters.Credentials) != 3 {
 			t.Fatalf("filtered events = %+v", view)
 		}
 		for _, row := range view.Entries {
@@ -192,13 +348,13 @@ func TestRequestEventAccountChangesPreserveHistory(t *testing.T) {
 				t.Fatalf("request metadata changed after reopen: %+v", row)
 			}
 		}
-		errors, err := database.RequestErrors(billing.RequestErrorQuery{Source: test.source}, eventStart)
-		if err != nil || errors.Total != test.failed || errors.Entries[0].Source != test.source {
+		errors, err := database.RequestErrors(billing.RequestErrorQuery{Credential: test.credential}, eventStart)
+		if err != nil || errors.Total != test.failed || errors.Entries[0].Credential != test.credential {
 			t.Fatalf("filtered errors = %+v, err = %v", errors, err)
 		}
 		analysis, err := database.Analysis(query, 7, eventStart)
 		if err != nil || analysis.Summary.Requests != int64(test.requests) ||
-			len(analysis.UsageDistribution.Sources) != 1 || analysis.UsageDistribution.Sources[0].Label != test.source {
+			len(analysis.UsageDistribution.Credentials) != 1 || analysis.UsageDistribution.Credentials[0].Label != test.credential {
 			t.Fatalf("filtered analysis = %+v, err = %v", analysis, err)
 		}
 	}
@@ -206,15 +362,15 @@ func TestRequestEventAccountChangesPreserveHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources := make(map[string]int64)
-	for _, source := range analysis.UsageDistribution.Sources {
-		sources[source.Label] = source.Requests
-		if source.TotalTokens != source.Requests*1000 || source.CostUSD != float64(source.Requests)*0.5 {
-			t.Fatalf("source usage = %+v", source)
+	credentials := make(map[string]int64)
+	for _, credential := range analysis.UsageDistribution.Credentials {
+		credentials[credential.Label] = credential.Requests
+		if credential.TotalTokens != credential.Requests*1000 || credential.CostUSD != float64(credential.Requests)*0.5 {
+			t.Fatalf("credential usage = %+v", credential)
 		}
 	}
-	if !reflect.DeepEqual(sources, wantSources) {
-		t.Fatalf("source distribution = %+v, want %+v", sources, wantSources)
+	if !reflect.DeepEqual(credentials, wantCredentials) {
+		t.Fatalf("credential distribution = %+v, want %+v", credentials, wantCredentials)
 	}
 }
 
@@ -250,9 +406,9 @@ func TestRequestEventRowsFollowTheKeyTheyName(t *testing.T) {
 	}
 	if entry := view.Entries[0]; entry.Label != "Alice Cooper" || entry.Preview != "sk-tes…0001" ||
 		entry.ExecutorType != "CodexExecutor" ||
-		entry.ReasoningEffort != "high" || entry.ServiceTier != "auto" ||
+		entry.ReasoningEffort != "high" || entry.ServiceTier != "auto" || *entry.EffectiveServiceTier != "default" ||
 		entry.ResponseServiceTier != "priority" || entry.ResponseModel != "gpt-5.6-luna" ||
-		entry.Source != "codex · ops@example.com" || entry.Provider != "codex" ||
+		entry.Credential != "codex · ops@example.com" || entry.Provider != "codex" ||
 		entry.LatencyMS != 1500 || entry.TTFTMS != 250 {
 		t.Fatalf("entry = %+v", entry)
 	}
@@ -356,6 +512,116 @@ func TestEventKeysIncludeOrphanedZeroUsage(t *testing.T) {
 	for _, key := range keys {
 		if key.Preview != billing.UnknownKeyPreview {
 			t.Fatalf("unexpected preview: %+v", key)
+		}
+	}
+}
+
+func TestEventFilterCountsFollowTheOtherSelections(t *testing.T) {
+	db := openTestDB(t)
+	state := billing.NewState()
+	event := func(scope, model, account string, minute int) billing.RequestEvent {
+		row := requestEvent(scope, eventStart.Add(time.Duration(minute)*time.Minute))
+		row.BillingModel, row.Account = model, account
+		return row
+	}
+	mustSave(t, db, state, billing.Changes{
+		NormalRequestEvents: []billing.RequestEvent{
+			event("a", "m1", "one", 0), event("", "m2", "two", 3),
+			event("a", "outside", "one", -120),
+		},
+		RequestErrorEvents: []billing.RequestErrorEvent{
+			{Event: event("a", "m1", "two", 1), Error: billing.RequestError{ErrorType: "limited"}},
+			{Event: event("b", "m2", "one", 2), Error: billing.RequestError{ErrorType: "upstream"}},
+			{Event: event("b", "m1", "one", 4), Error: billing.RequestError{ErrorType: "limited"}},
+		},
+	})
+	snapshot := mustQueryRequestEvents(t, db, billing.RequestEventQuery{}).SnapshotID
+	mustSave(t, db, state, billing.Changes{RequestErrorEvents: []billing.RequestErrorEvent{
+		{Event: event("a", "late", "late", 1), Error: billing.RequestError{ErrorType: "limited"}},
+	}})
+	from, to, since := eventStart, eventStart.Add(time.Hour), eventStart.Add(-time.Hour)
+	check := func(name string, filters billing.RequestEventFilterValues, keys, models, credentials map[string]int) {
+		t.Helper()
+		if !maps.Equal(filters.KeyCounts, keys) || !maps.Equal(filters.ModelCounts, models) ||
+			!maps.Equal(filters.CredentialCounts, credentials) {
+			t.Fatalf("%s counts = %+v", name, filters)
+		}
+	}
+
+	failed := true
+	for _, test := range []struct {
+		name                      string
+		query                     billing.RequestEventQuery
+		keys, models, credentials map[string]int
+	}{
+		{"selected", billing.RequestEventQuery{KeyScope: "a", Model: "m1", Failed: &failed},
+			map[string]int{"a": 1, "b": 1}, map[string]int{"m1": 1}, map[string]int{"codex · two": 1}},
+		{"account", billing.RequestEventQuery{Scope: "a"}, nil,
+			map[string]int{"m1": 2}, map[string]int{"codex · one": 1, "codex · two": 1}},
+	} {
+		query := test.query
+		query.From, query.To, query.SnapshotID, query.IncludeFilters = from, to, &snapshot, true
+		view, err := db.RequestEvents(query, since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(test.name, *view.Filters, test.keys, test.models, test.credentials)
+	}
+
+	errors, err := db.RequestErrors(billing.RequestErrorQuery{
+		KeyScope: "b", ErrorType: "limited", From: from, To: to, SnapshotID: &snapshot, IncludeFilters: true,
+	}, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("error", errors.Filters.RequestEventFilterValues,
+		map[string]int{"a": 1, "b": 1}, map[string]int{"m1": 1}, map[string]int{"codex · one": 1})
+}
+
+func TestRequestEventTokenDetailsRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+	zero, five, hour, input, read, output := int64(0), int64(5), int64(15), int64(40), int64(30), int64(8)
+	audioInput, audioRead, audioOutput := int64(25), int64(12), int64(6)
+	base := requestEvent("scope", eventStart)
+	full := base
+	full.At = eventStart.Add(1)
+	full.Cost.CacheWrite5mTokens = &five
+	full.Cost.CacheWrite1hTokens = &hour
+	full.Cost.ImageInputTokens = &input
+	full.Cost.ImageCacheReadTokens = &read
+	full.Cost.ImageOutputTokens = &output
+	full.Cost.AudioInputTokens = &audioInput
+	full.Cost.AudioCacheReadTokens = &audioRead
+	full.Cost.AudioOutputTokens = &audioOutput
+	full.Cost.CacheWrite1h = .00012
+	full.Cost.ImageInput = .00032
+	full.Cost.ImageCacheRead = .00006
+	full.Cost.ImageOutput = .000256
+	full.Cost.AudioInput = .00025
+	full.Cost.AudioCacheRead = .000036
+	full.Cost.AudioOutput = .00024
+	full.Cost.AppliedCacheWrite1hPer1M = 8
+	full.Cost.AppliedImageInputPer1M = 8
+	full.Cost.AppliedImageCacheReadPer1M = 2
+	full.Cost.AppliedImageOutputPer1M = 32
+	full.Cost.AppliedAudioInputPer1M = 10
+	full.Cost.AppliedAudioCacheReadPer1M = 3
+	full.Cost.AppliedAudioOutputPer1M = 40
+	zeros := base
+	zeros.At = eventStart.Add(2)
+	zeros.Cost.CacheWrite5mTokens = &zero
+	zeros.Cost.CacheWrite1hTokens = &zero
+	zeros.Cost.ImageInputTokens = &zero
+	zeros.Cost.ImageCacheReadTokens = &zero
+	zeros.Cost.ImageOutputTokens = &zero
+	zeros.Cost.AudioInputTokens = &zero
+	zeros.Cost.AudioCacheReadTokens = &zero
+	zeros.Cost.AudioOutputTokens = &zero
+	mustSave(t, db, billing.NewState(), billing.Changes{NormalRequestEvents: []billing.RequestEvent{base, full, zeros}})
+	entries := mustQueryRequestEvents(t, db, billing.RequestEventQuery{}).Entries
+	for i, want := range []billing.Cost{zeros.Cost, full.Cost, base.Cost} {
+		if !reflect.DeepEqual(entries[i].Cost, want) {
+			t.Fatalf("row %d cost=%+v want=%+v", i, entries[i].Cost, want)
 		}
 	}
 }

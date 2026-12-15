@@ -16,16 +16,19 @@ const VIEW_PREFERENCE_PREFIX = "cpa-key-billing.view.v1.";
 
 const embedded = window.parent !== window;
 document.body.classList.toggle("embedded", embedded);
-const ADMIN_TAB_IDS = ["keys", "analysis", "request-events", "errors", "auth-files", "ai-providers", "settings"];
-// sizhe233 hardening: API-key holders have no auth-files or ai-providers tab (routes return 404).
-const ACCOUNT_TAB_IDS = ["subscription", "analysis", "request-events", "errors"];
+// The first view of each role is its default.
+const ROLE_TABS = {
+  admin: ["keys", "analysis", "request-events", "errors", "auth-files", "ai-providers", "settings"],
+  // sizhe233 hardening: API-key holders have no auth-files or ai-providers tab (routes return 404).
+  account: ["subscription", "analysis", "request-events", "errors"]
+};
 const PAGE_ROUTE_KEY = "cpa-key-billing.route.v1." + (embedded ? "embedded" : "standalone");
+
+function roleTab(role, tab) { return ROLE_TABS[role].includes(tab) ? tab : ROLE_TABS[role][0]; }
 
 function parsePageRoute(value) {
   const [role, tab] = value.split("/");
-  if (role === "account") return { role, tab: ACCOUNT_TAB_IDS.includes(tab) ? tab : "subscription" };
-  if (role === "admin") return { role, tab: ADMIN_TAB_IDS.includes(tab) ? tab : "keys" };
-  return null;
+  return Object.hasOwn(ROLE_TABS, role) ? { role, tab: roleTab(role, tab) } : null;
 }
 
 function pageRoute() {
@@ -52,23 +55,22 @@ let sessionGeneration = 0;
 const activeRequests = new Set();
 let loginMode = initialRoute.role;
 let loginModeRequest = 0;
-function emptyAuthQuotaState() {
-  return { authQuotas: new Map(), authQuotaLoading: new Set(), authQuotaErrors: new Map(), authFileRevisions: new Map() };
-}
+function emptyAuthQuotaState() { return { authQuotaLoading: new Set(), authQuotaErrors: new Map(), authQuotaBatch: null }; }
 function emptyAdminUIState() {
   return {
     ...emptyAuthQuotaState(),
     keySubmissions: new Set(),
     authStatusSubmissions: new Map(),
     aiBalanceLoading: new Set(),
-    aiBalanceErrors: new Map()
+    aiBalanceErrors: new Map(),
+    aiBalanceBatch: null
   };
 }
 let adminUIState = emptyAdminUIState();
 let accountUIState = emptyAuthQuotaState();
 const authQuotaGeneration = { admin: 0, account: 0 };
 const credentialScope = { admin: "", account: "" };
-let accountTab = initialRoute.role === "account" ? initialRoute.tab : "subscription";
+let currentTab = "";
 
 function openCredentialDB() {
   return new Promise((resolve, reject) => {
@@ -184,19 +186,74 @@ async function api(method, path, body, opts) {
           : m("ui.server_error_http_value", { v0: resp.status }))
     );
     error.status = resp.status;
+    error.code = typeof payload?.error === "string" ? payload.error : "";
     throw error;
   }
-  return payload;
+  return opts?.withETag ? { payload, etag: resp.headers.get("ETag") } : payload;
 }
 
 const plugin = (method, path, body, opts) => api(method, PLUGIN_BASE + path, body, opts);
 const accountAPI = (path, opts) => api("GET", ACCOUNT_BASE + path, null, opts);
 
+let managementSession = null;
+
+// v8 stays undefined until a read settles it. Hosts always serve v0, so one missing v8 route keeps the session on v0.
+function currentManagementSession() {
+  if (managementSession?.generation !== sessionGeneration)
+    managementSession = { generation: sessionGeneration, v8: undefined, probe: null };
+  return managementSession;
+}
+
+async function probeManagementV8(session) {
+  try {
+    const result = await api("GET", "/v8/management/credentials?page=1&page_size=1", null, { keepSessionOnForbidden: true });
+    requireArray(result?.files, m("ui.auth_files"));
+    session.v8 ??= true;
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    session.v8 = false;
+  } finally { session.probe = null; }
+  return session.v8;
+}
+
+async function managementV8() {
+  const session = currentManagementSession();
+  return session.v8 ?? (session.probe ??= probeManagementV8(session));
+}
+
+// Writes follow the version the reads settled on and are never retried on the other one.
+async function managementPath(path, legacyPath) {
+  return (await managementV8()) ? "/v8/management/" + path : "/v0/management/" + legacyPath;
+}
+
+// Only a missing v8 route falls back to v0. A config node passes the value that stands for "not set".
+async function readManagement(path, readLegacy, { unset, ...opts } = {}) {
+  const session = currentManagementSession();
+  if (session.v8 !== false) {
+    try {
+      const result = await api("GET", "/v8/management/" + path, null, { ...opts, withETag: true });
+      session.v8 ??= true;
+      return { v8: true, ...result };
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      // CPA answers not_found for an unset node, but a v0-only panel may word its 404 the same way.
+      if (unset !== undefined && error.code === "not_found" && (await managementV8())) return { v8: true, payload: unset, etag: null };
+      session.v8 = false;
+    }
+  }
+  return { v8: false, payload: await readLegacy(), etag: null };
+}
+
+// v0 reports an empty list as null, while a missing field is an unexpected response.
+async function readLegacyList(field) {
+  const result = await api("GET", "/v0/management/" + field, null);
+  return result?.[field] === null ? [] : requireArray(result?.[field], field);
+}
+
 async function settleLoads(tasks) {
   const results = await Promise.allSettled(tasks);
   const failures = results.filter((result) => result.status === "rejected").map((result) => result.reason);
-  // Let every independent read finish, but never swallow unexpected errors.
-  // Authentication takes precedence over ordinary failures and cancellation.
+  // Wait for every read; authentication errors win over other failures and cancellation.
   const failure =
     failures.find((error) => error instanceof AuthError) || failures.find((error) => !(error instanceof StaleRequestError)) || failures[0];
   if (failure) throw failure;

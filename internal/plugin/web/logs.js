@@ -2,34 +2,47 @@ const expandedPluginLogIDs = new Set();
 
 const pluginLogLevels = {
   debug: { label: m("ui.debug"), class: "tag plain" },
-  error: { label: m("ui.error"), class: "tag bad" },
-  info: { label: m("ui.info"), class: "tag info" }
+  info: { label: m("ui.info"), class: "tag info" },
+  error: { label: m("ui.error"), class: "tag bad" }
 };
+
+const PLUGIN_LOG_FILTERS = {
+  level: {
+    id: "log-level",
+    label: m("ui.level"),
+    icon: "logs",
+    options: () => {
+      const counts = pagedList("logs").data?.level_counts || {};
+      return Object.entries(pluginLogLevels).map(([level, { label }]) => ({ value: level, label, detail: int(counts[level]) }));
+    }
+  },
+  search: searchFilter("log-search")
+};
+
+function pluginLogQuery() { return filterQuery(false, { level: PLUGIN_LOG_FILTERS.level }); }
 
 function renderPluginLogs() {
   const list = pagedList("logs");
-  const note = $("plugin-log-note");
+  renderFilterBar($("plugin-log-filters"), false, Object.values(PLUGIN_LOG_FILTERS), (filter) => {
+    if (filter === PLUGIN_LOG_FILTERS.level) guard(() => list.load(true));
+    else {
+      renderPluginLogs();
+      if (list.data) list.renderStatus();
+    }
+  });
+  const count = $("plugin-log-count");
   if (list.renderEmpty()) {
-    setText(note, "");
+    setText(count, "");
     return;
   }
   const pluginLogs = list.data.entries;
-  const filter = $("plugin-log-filter").value.trim().toLowerCase();
+  const filter = filterValue(false, PLUGIN_LOG_FILTERS.search).trim().toLowerCase();
   const currentIDs = new Set(pluginLogs.map((entry) => String(entry.id)));
   for (const id of expandedPluginLogIDs) if (!currentIDs.has(id)) expandedPluginLogIDs.delete(id);
-  const searched = pluginLogs.filter((pluginLog) => {
-    if (!filter) return true;
-    return matchesTerm(pluginLog.message || "", filter);
-  });
-  const counts = { ...list.data.level_counts, all: Object.values(list.data.level_counts || {}).reduce((sum, count) => sum + count, 0) };
-  const levelSelect = $("plugin-log-level");
-  for (const option of levelSelect.options) {
-    const label = option.value === "all" ? m("ui.all_levels") : pluginLogLevels[option.value].label;
-    const text = label + DISPLAY_SEPARATOR + int(counts[option.value]);
-    if (option.textContent !== text) setText(option, text);
-  }
-  const total = counts[levelSelect.value] || 0;
-  setText(note, loadedCountText(pluginLogs.length, total, list.complete));
+  const searched = pluginLogs.filter((pluginLog) => matchesTerm(pluginLog.message || "", filter));
+  const counts = list.data.level_counts || {};
+  const selected = filterValue(false, PLUGIN_LOG_FILTERS.level);
+  setText(count, int(selected ? counts[selected] : Object.values(counts).reduce((sum, value) => sum + value, 0)));
   list.renderItems(searched, {
     attrs: { class: "event-list", role: "list", "aria-label": m("ui.plugin_log_list") },
     empty: pluginLogs.length ? m("ui.no_matching_entries_in_loaded_logs") : m("ui.no_plugin_logs"),
@@ -62,7 +75,7 @@ function routeLogDetails(row) {
     const separator = field[1] === "selected_credential" ? line.indexOf("·", field[0].length) : -1;
     const start = separator < 0 ? field[0].length : separator + 1;
     const end = line.lastIndexOf('"');
-    // Preserve JSON whitespace and escapes; displayText would normalize middle-dot separators.
+    // displayText would normalize the middle dots inside JSON.
     details.append(line.slice(0, start), el("span", { class: "mask-blur", text: line.slice(start, end) }), line.slice(end));
   });
   return details;
@@ -77,21 +90,19 @@ function upstreamCredentialText(value) {
 
 function renderPluginLogMessage(pluginLog) {
   const message = pluginLog.message || "";
-  if (!message.startsWith("route ")) return el("div", { class: "plugin-log-message" }, message);
+  if (!message.startsWith("route ")) return el("div", { class: "event-detail" }, message);
   try {
     const row = JSON.parse(message.slice(6));
     const model = row.model_result === "deny" ? m("ui.denied") : row.model_result === "allow" ? m("ui.allowed") : m("ui.unknown_2");
     const check = {
       allow: { label: m("ui.credential_route_check_passed"), class: "tag ok" },
       deny: { label: m("ui.credential_route_check_denied"), class: "tag bad" },
-      unverified: { label: m("ui.credential_route_check_unverified"), class: "tag bad" },
-      selected: { label: m("ui.credential_route_check_not_recorded"), class: "tag plain" }
+      unverified: { label: m("ui.credential_route_check_unverified"), class: "tag bad" }
     }[row.credential_result];
     const credential =
       {
         unavailable: m("ui.upstream_credential_allowed_unavailable"),
         no_credential: m("ui.upstream_credential_none_allowed_serves_model"),
-        no_match: m("ui.upstream_credential_no_available_match"),
         not_reached: m("ui.upstream_credential_selection_not_reached"),
         not_observed: m("ui.upstream_credential_selection_not_observed"),
         unrestricted: m("ui.upstream_credential_unrestricted")
@@ -124,20 +135,11 @@ function renderPluginLogMessage(pluginLog) {
           el("span", { text: m("ui.request_result_value", { v0: outcome }) })
         )
       ),
-      el("pre", { class: "event-error-body mono" }, routeLogDetails(row))
+      el("pre", { class: "event-detail mono small" }, routeLogDetails(row))
     );
-  } catch (_) { return el("div", { class: "plugin-log-message" }, message); }
+  } catch (_) { return el("div", { class: "event-detail" }, message); }
 }
 
-$("plugin-log-filter").addEventListener("input", () => {
-  renderPluginLogs();
-  const list = pagedList("logs");
-  if (list.data) list.renderStatus();
-});
-$("plugin-log-level").addEventListener("change", () => {
-  saveChoice("admin", "plugin-log-level");
-  guard(() => pagedList("logs").load(true));
-});
 $("plugin-logs-clear").onclick = () =>
   openActionDialog(
     m("ui.clear_all_plugin_logs"),
@@ -145,6 +147,6 @@ $("plugin-logs-clear").onclick = () =>
     undefined,
     async () => {
       const result = await mutateAdmin("DELETE", "/plugin-logs");
-      notify(m("ui.cleared_value_plugin_log_entries", { v0: result.cleared }));
+      notify(m("ui.cleared_plugin_log_entries", { count: int(result.cleared) }));
     }
   );

@@ -1,3 +1,4 @@
+// type names the v8 config node, list the v0 endpoint, and provider the identity CPA gives its credentials.
 const AI_PROVIDER_TYPES = [
   { type: "claude", provider: "claude", list: "claude-api-key", brand: "claude" },
   { type: "codex", provider: "codex", list: "codex-api-key", brand: "codex" },
@@ -9,14 +10,21 @@ const AI_PROVIDER_TYPES = [
   { type: "openai-compatibility", list: "openai-compatibility", brand: "openai" }
 ];
 
+// v8 returns headers and prefixes as written, while v0 returns them the way CPA applies them.
 function sortedConfiguredHeaders(headers) {
-  if (!headers) return "";
-  return Object.keys(headers).sort().map((key) => key + "\0" + headers[key] + "\0").join("");
+  const applied = new Map(
+    Object.entries(headers || {}).map(([name, value]) => [name.trim(), String(value ?? "").trim()]).filter(([name, value]) => name && value)
+  );
+  return [...applied.keys()].sort().map((name) => name + "\0" + applied.get(name) + "\0").join("");
 }
 
-async function configuredCredentialRef(kind, parts, counters) {
-  // These hashes must stay byte-identical to CPA's StableIDGenerator and
-  // the plugin's CredentialFingerprint so exact bindings match candidates.
+function appliedPrefix(prefix) {
+  const trimmed = String(prefix ?? "").trim().replace(/^\/+|\/+$/g, "");
+  return trimmed.includes("/") ? "" : trimmed;
+}
+
+// Hashing the distinguishing fields, unlike the host's runtime credential, survives disabling the entry.
+async function configuredEntryRef(kind, parts, counters) {
   const digest = await sha256Hex(kind + parts.map((part) => "\0" + String(part || "").trim()).join(""));
   const base = kind + ":" + digest.slice(0, 12);
   const collision = counters.get(base) || 0;
@@ -25,36 +33,54 @@ async function configuredCredentialRef(kind, parts, counters) {
   return "sha256:" + (await sha256Hex("cpa-key-billing:credential:v1\0" + id));
 }
 
-function configuredProviderDetails(entry, type, name) {
+function compatibleProviderIdentity(name) {
+  const id = name.toLowerCase() || "openai-compatibility";
   return {
-    type,
-    name: String(name ?? "").trim(),
-    auth_index: entry["auth-index"] || "",
-    base_url: (entry["base-url"] || "").trim(),
-    priority: entry.priority ?? 0
+    kind: "selection:openai-compatibility:" + id,
+    provider: id === "openai-compatibility" || id.startsWith("openai-compatible-") ? id : "openai-compatible-" + id
   };
 }
 
-// The v0 lists name only OpenAI-compatible providers, while CLIProxyAPI v8 names
-// every group of keys. Hosts before v8, or without providers, answer 404.
-async function readProviderGroupNames() {
-  let groups;
-  try { groups = await api("GET", "/v8/management/config/api-keys", null); } catch (error) {
-    if (error.status === 404) return new Map();
-    throw error;
+function withoutAuthIndex({ auth_index: _, ...item }) { return item; }
+
+// A flat v0 entry becomes a group of one key, so its group index is still its list index.
+function legacyProviderGroup(type, entry) {
+  const label = m("ui.ai_providers");
+  const normalize = (item) => {
+    const { "auth-index": auth_index, ...fields } = requireObject(item, label);
+    return { ...fields, auth_index };
+  };
+  if (type !== "openai-compatibility") return { keys: [normalize(entry)] };
+  const { "api-key-entries": keys, ...group } = normalize(entry);
+  return { ...group, keys: requireArray(keys ?? [], label).map(normalize) };
+}
+
+async function readLegacyProviderGroups() {
+  const lists = await Promise.all(AI_PROVIDER_TYPES.map(({ list }) => readLegacyList(list)));
+  return Object.fromEntries(
+    AI_PROVIDER_TYPES.map(({ type }, index) => [type, lists[index].map((entry) => legacyProviderGroup(type, entry))])
+  );
+}
+
+// The groups hold plaintext keys: callers keep them only for the duration of one read or write.
+async function readProviderGroups() {
+  const { v8, payload: groups, etag } = await readManagement("config/api-keys", readLegacyProviderGroups, { unset: {} });
+  const label = m("ui.ai_providers");
+  const known = AI_PROVIDER_TYPES.filter(({ type }) => Object.hasOwn(requireObject(groups, label), type));
+  // An unrelated object must not read as an empty configuration.
+  if (!known.length && Object.keys(groups).length) throw new UIError(m("ui.invalid_response_for_value", { v0: label }));
+  for (const { type } of known) {
+    for (const group of requireArray(groups[type] ?? [], label)) {
+      const { keys } = requireObject(group, label);
+      for (const key of requireArray(type === "openai-compatibility" ? (keys ?? []) : keys, label)) requireObject(key, label);
+    }
   }
-  const names = new Map();
-  for (const group of Object.values(groups).flat()) for (const key of group.keys) if (key.auth_index) names.set(key.auth_index, group.name);
-  return names;
+  return { v8, groups, etag };
 }
 
 async function readProviderConfiguration() {
-  const [lists, groupNames] = await Promise.all([
-    Promise.all(AI_PROVIDER_TYPES.map((kind) => api("GET", "/v0/management/" + kind.list, null))),
-    readProviderGroupNames()
-  ]);
-  const config = Object.assign({}, ...lists);
-  return { config, ...(await parseConfiguredProviders(config, groupNames)) };
+  const configuration = await readProviderGroups();
+  return { ...configuration, ...(await parseConfiguredProviders(configuration.groups)) };
 }
 
 async function syncConfiguredProviders() {
@@ -63,104 +89,49 @@ async function syncConfiguredProviders() {
   return targets;
 }
 
-async function parseConfiguredProviders(config, groupNames) {
+async function parseConfiguredProviders(groups) {
   const generation = sessionGeneration;
   const counters = new Map();
-  const disabledCounters = new Map();
-  // Config identities stay stable when disabled providers lose their runtime identity.
-  const configCounters = new Map();
   const credentials = [];
   const targets = new Map();
-  const add = (credential, list, index, configRef = credential.ref, keyIndex = null) => {
-    credentials.push({ ...credential, config_ref: configRef });
-    targets.set(credential.ref, {
-      list,
-      index,
-      keyIndex,
-      group: list + ":" + index,
-      editor: {
-        weightEditable: list !== "openai-compatibility" || keyIndex !== null,
-        sharedPriority: list === "openai-compatibility" && (config[list][index]["api-key-entries"] || []).length > 1
-      },
-      excludedModels: config[list][index]["excluded-models"] || []
-    });
-  };
 
   for (const { type, list, provider } of AI_PROVIDER_TYPES) {
-    if (type === "openai-compatibility") continue;
-    for (const [index, entry] of (config[list] || []).entries()) {
-      const apiKey = (entry["api-key"] || "").trim();
-      const baseURL = (entry["base-url"] || "").trim();
-      if (!apiKey && !baseURL) continue;
-      const parts = [apiKey, baseURL, entry["proxy-url"]];
-      if (type !== "vertex") parts.push(entry.prefix, sortedConfiguredHeaders(entry.headers));
-      add(
-        {
-          ref: await configuredCredentialRef(provider + ":apikey", parts, counters),
-          ...configuredProviderDetails(entry, type, groupNames.get(entry["auth-index"])),
-          provider,
+    const compatible = type === "openai-compatibility";
+    for (const [index, group] of (groups[type] || []).entries()) {
+      const name = String(group.name ?? "").trim();
+      const identity = compatible ? compatibleProviderIdentity(name) : { kind: provider + ":apikey", provider };
+      const keys = group.keys || [];
+      // A compatible provider without keys is itself the credential.
+      for (const [keyIndex, key] of compatible && !keys.length ? [[null, group]] : keys.entries()) {
+        const entry = { ...group, ...Object.fromEntries(Object.entries(key).filter(([, value]) => value != null)) };
+        const apiKey = String(entry["api-key"] ?? "").trim();
+        const baseURL = String(entry["base-url"] ?? "").trim();
+        if (!compatible && !apiKey && !baseURL) continue;
+        const parts = keyIndex === null ? [baseURL] : [apiKey, baseURL, (compatible ? key : entry)["proxy-url"]];
+        if (!compatible && type !== "vertex") parts.push(appliedPrefix(entry.prefix), sortedConfiguredHeaders(entry.headers));
+        const ref = await configuredEntryRef(identity.kind, parts, counters);
+        credentials.push({
+          config_ref: ref,
+          type,
+          name,
+          provider: identity.provider,
+          auth_index: key.auth_index || "",
+          base_url: baseURL,
+          priority: (compatible ? group : entry).priority ?? 0,
           key_preview: previewCredential(apiKey),
           weight: Math.max(0, entry.weight ?? 1),
-          disabled: (entry["excluded-models"] || []).some((model) => model.trim() === "*")
-        },
-        list,
-        index
-      );
-    }
-  }
-
-  for (const [index, entry] of (config["openai-compatibility"] || []).entries()) {
-    // Disabled providers have no runtime identity and must not consume the live ID counters.
-    const disabled = entry.disabled === true;
-    const kindPrefix = disabled ? "disabled:" : "";
-    const providerCounters = disabled ? disabledCounters : counters;
-    const providerName = (entry.name || "").trim().toLowerCase() || "openai-compatibility";
-    const provider =
-      providerName === "openai-compatibility" || providerName.startsWith("openai-compatible-")
-        ? providerName
-        : "openai-compatible-" + providerName;
-    const apiKeys = entry["api-key-entries"] || [];
-    if (!apiKeys.length) {
-      add(
-        {
-          ref: await configuredCredentialRef(kindPrefix + "openai-compatibility:" + providerName, [entry["base-url"]], providerCounters),
-          ...configuredProviderDetails(entry, "openai-compatibility", entry.name),
-          provider,
-          key_preview: "",
-          weight: 1,
-          disabled
-        },
-        "openai-compatibility",
-        index,
-        await configuredCredentialRef("selection:openai-compatibility:" + providerName, [entry["base-url"]], configCounters)
-      );
-      continue;
-    }
-    for (const [keyIndex, apiKeyEntry] of apiKeys.entries()) {
-      const apiKey = (apiKeyEntry["api-key"] || "").trim();
-      add(
-        {
-          ref: await configuredCredentialRef(
-            kindPrefix + "openai-compatibility:" + providerName,
-            [apiKey, entry["base-url"], apiKeyEntry["proxy-url"]],
-            providerCounters
-          ),
-          ...configuredProviderDetails(entry, "openai-compatibility", entry.name),
-          auth_index: apiKeyEntry["auth-index"] || "",
-          provider,
-          key_preview: previewCredential(apiKey),
-          weight: Math.max(0, apiKeyEntry.weight ?? 1),
-          disabled
-        },
-        "openai-compatibility",
-        index,
-        await configuredCredentialRef(
-          "selection:openai-compatibility:" + providerName,
-          [apiKey, entry["base-url"], apiKeyEntry["proxy-url"]],
-          configCounters
-        ),
-        keyIndex
-      );
+          disabled: compatible ? group.disabled === true : (entry["excluded-models"] || []).some((model) => model.trim() === "*")
+        });
+        targets.set(ref, {
+          type,
+          list,
+          index,
+          keyIndex,
+          authIndex: key.auth_index || "",
+          group: [type, index, ...(compatible ? [] : [keyIndex])].join(":"),
+          editor: { weightEditable: keyIndex !== null, sharedPriority: compatible && keys.length > 1 }
+        });
+      }
     }
   }
 
@@ -168,9 +139,10 @@ async function parseConfiguredProviders(config, groupNames) {
   return { credentials, targets };
 }
 
+// Entries that differ only in their connection pool are numbered by position, so reordering can swap their refs.
 function configuredProviderTarget(provider, targets) {
-  const target = targets.get(provider.ref);
-  if (!target) throw new UIError(m("ui.provider_config_changed"));
+  const target = targets.get(provider.config_ref);
+  if (!target || (provider.auth_index && provider.auth_index !== target.authIndex)) throw new UIError(m("ui.provider_config_changed"));
   return target;
 }
 
@@ -180,36 +152,53 @@ async function readConfiguredProviderTargets(providers) {
   return targets;
 }
 
-function writeConfiguredProvider(provider, changes) {
-  return queueAdminData("configuration", async () => {
-    const { config, targets } = await readProviderConfiguration();
-    const target = configuredProviderTarget(provider, targets);
-    const entry = config[target.list][target.index];
-    const patch = {};
-    if (changes.priority !== undefined) patch.priority = changes.priority;
-    if (changes.weight !== undefined) {
-      if (target.list === "openai-compatibility") {
-        if (target.keyIndex === null || !entry["api-key-entries"]?.[target.keyIndex]) throw new UIError(m("ui.provider_config_changed"));
-        patch["api-key-entries"] = entry["api-key-entries"].map(({ "auth-index": _, ...item }, index) => ({
-          ...item,
-          ...(index === target.keyIndex ? { weight: changes.weight } : {})
-        }));
-      } else patch.weight = changes.weight;
+async function putProviderGroups(type, groups, etag) {
+  // If-Match compares strongly: a wildcard, weak tag or list would not protect the write.
+  if (!/^"[^"]+"$/.test(etag ?? "")) throw new UIError(m("ui.invalid_server_response"));
+  const body = groups.map((group) => ({ ...withoutAuthIndex(group), ...(group.keys ? { keys: group.keys.map(withoutAuthIndex) } : {}) }));
+  try { await api("PUT", "/v8/management/config/api-keys/" + type, body, { headers: { "If-Match": etag } }); } catch (error) {
+    if (error.status === 409 || error.status === 412) throw new UIError(m("ui.provider_config_changed"));
+    throw error;
+  }
+}
+
+// Each write starts from a fresh read, so queued changes to one provider type build on each other.
+async function updateConfiguredProvider(provider, { priority, weight, enabled }) {
+  const { v8, groups, etag, targets } = await readProviderConfiguration();
+  const { type, list, index, keyIndex } = configuredProviderTarget(provider, targets);
+  const compatible = type === "openai-compatibility";
+  const group = groups[type][index];
+  const key = group.keys?.[keyIndex];
+  const fields = {};
+  if (priority !== undefined) fields.priority = priority;
+  if (weight !== undefined) {
+    if (compatible) fields.keys = group.keys.map((item) => (item === key ? { ...item, weight } : item)); else fields.weight = weight;
+  }
+  if (enabled !== undefined) {
+    if (compatible) fields.disabled = !enabled;
+    else {
+      const models = (key["excluded-models"] ?? group["excluded-models"] ?? []).filter((model) => model.trim() !== "*");
+      fields["excluded-models"] = enabled ? models : [...models, "*"];
     }
-    if (Object.keys(patch).length) await api("PATCH", "/v0/management/" + target.list, { index: target.index, value: patch });
-    if (changes.note !== undefined)
-      await plugin("POST", "/ai-providers/note", { ref: provider.ref, note: changes.note }, { command: true });
+  }
+  if (!Object.keys(fields).length) return;
+  if (v8) {
+    Object.assign(compatible ? group : key, fields);
+    await putProviderGroups(type, groups[type], etag);
+    return;
+  }
+  const { keys, ...value } = fields;
+  if (keys) value["api-key-entries"] = keys.map(withoutAuthIndex);
+  await api("PATCH", "/v0/management/" + list, { index, value });
+}
+
+function writeConfiguredProvider(provider, { note, ...changes }) {
+  return queueAdminData("configuration", async () => {
+    await updateConfiguredProvider(provider, changes);
+    if (note !== undefined) await plugin("POST", "/ai-providers/note", { ref: provider.ref, note }, { command: true });
   });
 }
 
-function setConfiguredProviderEnabled(target, enabled) {
-  const value =
-    target.list === "openai-compatibility"
-      ? { disabled: !enabled }
-      : {
-          "excluded-models": enabled
-            ? target.excludedModels.filter((model) => model.trim() !== "*")
-            : [...new Set([...target.excludedModels, "*"])]
-        };
-  return queueAdminData("configuration", () => api("PATCH", "/v0/management/" + target.list, { index: target.index, value }));
+function setConfiguredProviderEnabled(provider, enabled) {
+  return queueAdminData("configuration", () => updateConfiguredProvider(provider, { enabled }));
 }

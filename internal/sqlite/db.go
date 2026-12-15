@@ -1,4 +1,3 @@
-// Package sqlite implements billing.Repository with SQLite.
 package sqlite
 
 import (
@@ -18,7 +17,7 @@ import (
 	"cpa-key-billing/internal/billing"
 )
 
-const schemaVersion = 24
+const schemaVersion = 31
 
 type DB struct {
 	db   *sql.DB
@@ -29,8 +28,6 @@ type DB struct {
 // before schema 20; nil means the headers report nothing.
 type StoredQuotaHeaders func(provider string, headers http.Header, at time.Time) *billing.QuotaReport
 
-// Open opens the billing database at path, migrating older formats;
-// storedHeaders reads the quota headers that formats before schema 20 stored.
 func Open(path string, storedHeaders StoredQuotaHeaders) (*DB, error) {
 	database, err := connect(path)
 	if err != nil {
@@ -53,7 +50,6 @@ func Open(path string, storedHeaders StoredQuotaHeaders) (*DB, error) {
 	return database, nil
 }
 
-// connect opens the database at path as it is.
 func connect(path string) (*DB, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -80,7 +76,7 @@ func (d *DB) initSchema(tx *sql.Tx, storedHeaders StoredQuotaHeaders) error {
 		return fmt.Errorf("Read billing database %s: %w", d.path, err)
 	}
 	switch version {
-	case 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23:
+	case 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30:
 		if err := migrateSchema(tx, version, storedHeaders); err != nil {
 			return err
 		}

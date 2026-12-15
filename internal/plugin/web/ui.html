@@ -15,7 +15,11 @@
     </script>
     <style>
       /*style.css*/
+      /*credentials.css*/
+      /*toolbar.css*/
+      /*choice-menu.css*/
       /*table-selection.css*/
+      /*notice.css*/
     </style>
     <script>
       /*theme.js*/
@@ -27,16 +31,17 @@
         <div class="gate-top">
           <h1 id="gate-title" data-i18n="ui.choose_an_access_method">Choose an access method</h1>
           <div class="standalone-actions">
+            <button type="button" class="icon-action" data-page-action="language" aria-label="Language" data-i18n-aria-label="language.select"></button>
             <button type="button" class="icon-action" data-page-action="theme" aria-label="Switch theme" data-i18n-aria-label="ui.switch_theme"></button>
           </div>
         </div>
-        <div class="segmented-control" role="tablist" aria-label="Access method" data-i18n-aria-label="ui.access_method">
+        <div class="tabs fill" role="tablist" aria-label="Access method" data-i18n-aria-label="ui.access_method">
           <button id="gate-mode-admin" type="button" role="tab" aria-selected="true" class="active" data-i18n="ui.management_key">Management key</button>
           <button id="gate-mode-account" type="button" role="tab" aria-selected="false" data-i18n="ui.api_key_access">API key</button>
         </div>
         <form id="gate-form">
           <input id="gate-username" class="hidden" type="text" name="access-role" autocomplete="username" value="admin" />
-          <div id="gate-error" class="notice err"></div>
+          <div id="gate-error" role="alert"></div>
           <label class="field">
             <span id="gate-key-label" data-i18n="ui.management_key">Management key</span>
             <input id="gate-key" type="password" autocomplete="current-password" placeholder="Enter management key"  data-i18n-placeholder="ui.enter_management_key"/>
@@ -47,552 +52,286 @@
       </section>
 
       <main id="app" class="hidden">
-        <header class="head app-header">
-          <div class="app-title"><h1><span data-lucide-icon="key" aria-hidden="true"></span><span>CPA Key Billing</span></h1></div>
+        <header class="app-header">
+          <div class="app-title">
+            <h1>
+              <span data-lucide-icon="key" aria-hidden="true"></span>
+              <span class="admin-only">CPA Key Billing</span>
+              <span class="account-only" data-i18n="ui.api_key_usage">API Key Usage</span>
+            </h1>
+            <span id="account-identity" class="account-only muted mono mask-blur"></span>
+          </div>
           <div class="standalone-actions" aria-label="Page actions" data-i18n-aria-label="ui.page_actions">
+            <button type="button" class="icon-action" data-page-action="language" aria-label="Language" data-i18n-aria-label="language.select"></button>
             <button type="button" class="icon-action" data-page-action="theme" aria-label="Switch theme" data-i18n-aria-label="ui.switch_theme"></button>
             <button type="button" class="icon-action" data-page-action="logout" aria-label="Sign out" data-i18n-aria-label="ui.sign_out"></button>
           </div>
         </header>
-
-        <div class="page-tabs-row">
-          <nav class="page-navigation" aria-label="Management views" data-i18n-aria-label="ui.management_views">
+        <nav id="toolbar" class="toolbar">
+          <div class="toolbar-main">
             <div class="page-tab-switcher">
-              <div class="tabs">
-                <button type="button" data-tab="keys" class="active">API Key</button>
-                <button type="button" data-tab="analysis" data-i18n="ui.analysis">Analysis</button>
-                <button type="button" data-tab="request-events" data-i18n="ui.request_events">Request events</button>
-                <button type="button" data-tab="errors" data-i18n="ui.error_events">Error events</button>
-                <button type="button" data-tab="auth-files" data-i18n="ui.auth_files">Auth Files</button>
-                <button type="button" data-tab="ai-providers" data-i18n="ui.ai_providers">AI Providers</button>
-                <button type="button" data-tab="settings" data-i18n="ui.settings">Settings</button>
-              </div>
-              <span class="native-select page-tab-select">
-                <select id="page-tab-select" aria-label="Select view" data-i18n-aria-label="ui.select_view"></select>
-              </span>
+              <div id="page-tabs" class="tabs"></div>
+              <button id="page-tab-menu" class="page-tab-menu" type="button"></button>
             </div>
-            <div class="page-tab-tools">
+            <div id="page-filters" class="filter-bar"></div>
+          </div>
+          <div class="toolbar-tools">
+            <div id="time-range" class="time-range-control">
+              <button id="time-range-trigger" class="time-range-trigger" type="button" aria-haspopup="dialog" aria-expanded="false">
+                <span class="time-range-icon" data-lucide-icon="clock" aria-hidden="true"></span>
+                <span id="time-range-label" data-i18n="ui.last_30_days">Last 30 days</span>
+                <span class="menu-chevron" data-lucide-icon="chevron-down" aria-hidden="true"></span>
+              </button>
+              <div id="time-range-popover" class="time-range-popover hidden" role="dialog" aria-label="Select time range" data-i18n-aria-label="ui.select_time_range"></div>
+            </div>
+            <div class="toolbar-actions">
+              <div class="refresh-control">
+                <button id="page-refresh" class="toolbar-button" type="button"></button>
+                <button
+                  id="auto-refresh"
+                  class="toolbar-button"
+                  type="button"
+                  aria-label="Auto refresh interval"
+                  data-i18n-aria-label="ui.auto_refresh_interval"
+                  data-tip="Auto refresh interval"
+                  data-i18n-data-tip="ui.auto_refresh_interval"
+                ></button>
+              </div>
               <button
                 id="privacy-mask"
-                class="icon-action privacy-mask-button"
+                class="toolbar-button"
                 type="button"
                 aria-pressed="false"
                 data-tip="Blur API keys, labels, and account emails"
                 data-i18n-data-tip="ui.blur_api_keys_labels_and_account_emails"
               ></button>
-              <button type="button" class="icon-action" data-page-action="refresh" aria-label="Refresh" data-i18n-aria-label="ui.refresh"></button>
-            </div>
-          </nav>
-          <div id="page-tab-actions" class="page-tab-actions hidden">
-            <span id="shared-key-filter" class="native-select mask-select page-key-filter hidden">
-              <select id="analysis-key" aria-label="Filter by API key" data-i18n-aria-label="ui.filter_by_api_key"> <option value="" data-i18n="ui.all_api_keys">All API keys</option> </select>
-            </span>
-            <div id="shared-time-filter" class="time-range-control hidden">
-              <button id="shared-time-trigger" class="time-range-trigger" type="button" aria-haspopup="dialog" aria-expanded="false">
-                <span class="time-range-icon" data-lucide-icon="clock" aria-hidden="true"></span>
-                <span id="shared-time-label" data-i18n="ui.last_30_days">Last 30 days</span>
-                <span class="time-range-chevron" data-lucide-icon="chevron-down" aria-hidden="true"></span>
-              </button>
-              <div id="shared-time-popover" class="time-range-popover hidden" role="dialog" aria-label="Select time range" data-i18n-aria-label="ui.select_time_range"></div>
-            </div>
-            <span id="display-currency-control" class="native-select display-currency-control hidden">
-              <span class="native-select-icon" data-lucide-icon="circle-dollar-sign" aria-hidden="true"></span>
-              <select id="display-currency" aria-label="Display currency" data-i18n-aria-label="ui.display_currency"></select>
-            </span>
-            <span id="auto-refresh-control" class="native-select auto-refresh-control hidden">
-              <span class="native-select-icon" data-lucide-icon="timer" aria-hidden="true"></span>
-              <select id="auto-refresh" aria-label="Auto refresh interval" data-i18n-aria-label="ui.auto_refresh_interval"></select>
-            </span>
-            <div id="event-actions" class="event-actions hidden">
-              <button id="request-event-columns" class="labeled-icon-button hidden" type="button" aria-haspopup="dialog" data-i18n="ui.columns">Columns</button>
-              <button id="events-export" class="labeled-icon-button hidden" type="button" data-i18n="ui.export">Export</button>
-              <button id="events-clear" class="labeled-icon-button hidden" type="button" aria-haspopup="dialog" data-i18n="ui.data_cleanup">Cleanup</button>
+              <button
+                id="page-menu"
+                class="toolbar-button"
+                type="button"
+                aria-label="More actions"
+                data-i18n-aria-label="ui.more_actions"
+                data-tip="More actions"
+                data-i18n-data-tip="ui.more_actions"
+              ></button>
             </div>
           </div>
-        </div>
-        <div id="shared-time-backdrop" class="time-range-backdrop hidden"></div>
+        </nav>
+        <div id="time-range-backdrop" class="time-range-backdrop hidden"></div>
+        <div id="data-status" role="status"></div>
+        <section id="account-untracked" class="card account-empty hidden">
+          <h2 data-i18n="ui.no_billing_records_yet">No usage recorded yet</h2>
+          <p class="muted" data-i18n="ui.this_api_key_is_valid_but_the_plugin_has_not_received_any_attributable_usage_yet">This API key is valid. Usage will appear here after the plugin receives a usage record for it.</p>
+        </section>
 
-        <div id="admin-data-status" class="notice err" role="status"></div>
-        <section id="tab-keys">
-          <div class="card">
-            <div class="row spread section-toolbar">
-              <h2>API Key</h2>
-              <div class="row section-actions">
-                <input id="key-filter" placeholder="Search API keys, labels, or plans" class="wide-search"  data-i18n-placeholder="ui.search_api_keys_labels_or_plans"/>
-                <div class="row key-toolbar-buttons">
-                  <label class="toggle-filter">
-                    <input id="keys-include-deleted" type="checkbox" role="switch" />
-                    <span data-i18n="ui.include_deleted">Include deleted</span>
-                  </label>
-                  <button id="keys-import-labels" class="labeled-icon-button" type="button" data-i18n="ui.import_labels">Import labels</button>
-                  <button id="keys-reset-all" class="labeled-icon-button">
-                    <span data-lucide-icon="rotate-cw-clock" aria-hidden="true"></span>
-                    <span data-i18n="ui.reset_all_quotas">Reset all quotas</span>
-                  </button>
-                </div>
+        <section id="tab-keys" class="page-view hidden"><div class="card"><div id="keys-body"></div></div></section>
+
+        <section id="tab-subscription" class="page-view hidden">
+          <div class="stats account-subscription-stats">
+            <div class="card account-plan">
+              <div class="row spread">
+                <h2 id="account-plan-name" data-i18n="ui.remaining_subscription_quota">Quota remaining</h2>
+                <span id="account-plan-status" class="tag plain"></span>
               </div>
+              <div id="account-windows"></div>
             </div>
-            <div id="keys-body"></div>
+            <div class="card account-plan">
+              <h2 data-i18n="ui.concurrency_limit">Concurrency limit</h2>
+              <b id="account-concurrency" class="account-plan-value">—</b>
+              <div class="muted small" data-i18n="ui.active_connections_concurrency_limit_for_this_api_key">In-flight requests&thinsp;/&thinsp;concurrency limit for this API key</div>
+            </div>
+          </div>
+          <div class="card" id="account-access-card"> <h2 data-i18n="ui.access_permissions">Access permissions</h2> <div id="account-access"></div> </div>
+          <div class="card"> <h2 data-i18n="ui.model_prices">Model prices</h2> <div id="account-models" class="account-models"></div> </div>
+        </section>
+
+        <section id="tab-analysis" class="page-view hidden"><div id="analysis-body"></div></section>
+
+        <section id="tab-request-events" class="page-view hidden">
+          <div class="card event-list-card"><div id="request-events-body" class="event-list-region"></div></div>
+        </section>
+
+        <section id="tab-errors" class="page-view hidden">
+          <div class="card event-list-card"><div id="errors-body" class="event-list-region"></div></div>
+        </section>
+
+        <section id="tab-auth-files" class="page-view hidden">
+          <div class="card">
+            <div id="auth-files-body" class="credential-list"></div>
+            <p class="account-only muted small table-footnote" data-i18n="ui.auth_file_usage_scope">Requests, tokens and costs cover only the current API key, not the auth file’s total usage.</p>
           </div>
         </section>
 
-        <section id="tab-analysis" class="hidden"><div id="analysis-body"></div></section>
-
-        <section id="tab-plans" class="hidden">
+        <section id="tab-ai-providers" class="page-view hidden">
           <div class="card">
-            <div class="row spread settings-section-header"> <h2 data-i18n="ui.subscription_plans">Subscription plans</h2> <button id="plan-new" type="button" data-i18n="ui.create_plan">Create plan</button> </div>
+            <div id="ai-providers-body" class="credential-list"></div>
+            <p class="account-only muted small table-footnote" data-i18n="ui.ai_provider_usage_scope">Usage covers only the current API key. Balances reflect the last admin query.</p>
+          </div>
+        </section>
+
+        <section id="tab-settings" class="page-view hidden">
+          <div class="card">
+            <div class="section-header"> <h2 data-i18n="ui.subscription_plans">Subscription plans</h2> <div class="section-actions"><button id="plan-new" type="button" class="labeled-icon-button"><span data-lucide-icon="plus" aria-hidden="true"></span><span data-i18n="ui.create_plan">Create plan</span></button></div> </div>
             <div id="plans-body"></div>
           </div>
-          <dialog id="plan-dialog" class="settings-dialog plan-dialog">
-            <h2 id="plan-dialog-title" data-i18n="ui.create_plan">Create plan</h2>
-            <div class="editor-state notice hidden"></div>
-            <input id="plan-id" type="hidden" />
-            <div class="plan-details">
-              <label class="field"> <span data-i18n="ui.plan_name">Plan name</span> <input id="plan-name" placeholder="Team quota"  data-i18n-placeholder="ui.team_quota"/> </label>
-              <label class="field"> <span data-i18n="ui.cycle_mode">Reset schedule</span>
-                <span class="native-select"><select id="plan-cycle-mode">
-                  <option value="independent" data-i18n="ui.independent_cycles">Per-key schedule</option>
-                  <option value="unified" data-i18n="ui.shared_cycles">Shared schedule</option>
-                </select></span>
-              </label>
-              <label class="field"> <span data-i18n="ui.currency">Currency</span>
-                <span class="native-select"><select id="plan-currency"></select></span>
-              </label>
-            </div>
-            <div class="row spread plan-windows-heading">
-              <span class="small muted" data-i18n="ui.quota_windows">Quota windows</span>
-              <button id="plan-window-add" type="button" class="link small" data-i18n="ui.add_window">Add window</button>
-            </div>
-            <div id="plan-windows"></div>
-            <div class="selection-section">
-              <div class="small muted" data-i18n="ui.bind_api_keys">Assign API keys</div>
-              <div id="plan-key-list" class="selection-list"></div>
-            </div>
-            <div class="row dialog-actions">
-              <button id="plan-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
-              <button id="plan-save" class="primary" type="button" data-i18n="ui.save">Save</button>
-            </div>
-          </dialog>
-        </section>
-
-        <section id="tab-routes" class="hidden">
           <div class="card">
-            <div class="row spread settings-section-header"> <h2 data-i18n="ui.routing_rules">Routing rules</h2> <button id="route-new" type="button" data-i18n="ui.create_rule">Create rule</button> </div>
+            <div class="section-header"> <h2 data-i18n="ui.routing_rules">Routing rules</h2> <div class="section-actions"><button id="route-new" type="button" class="labeled-icon-button"><span data-lucide-icon="plus" aria-hidden="true"></span><span data-i18n="ui.create_rule">Create rule</span></button></div> </div>
             <div id="routes-body"></div>
           </div>
-          <dialog id="route-dialog" class="settings-dialog route-dialog">
-            <h2 id="route-dialog-title" data-i18n="ui.create_rule">Create rule</h2>
-            <div class="editor-state notice hidden"></div>
-            <input id="route-id" type="hidden" />
-            <div class="route-form-toolbar">
-              <label class="field"> <span data-i18n="ui.rule_name">Rule name</span> <input id="route-name" placeholder="Codex auth files"  data-i18n-placeholder="ui.codex_auth_files"/> </label>
-              <label class="field"> <span data-i18n="ui.filter">Filter</span> <input id="route-rule-search" type="search" placeholder="Search models or credentials"  data-i18n-placeholder="ui.search_models_or_credentials"/> </label>
-              <div class="row compact-actions">
-                <button id="route-rule-all" type="button" class="link" data-i18n="ui.allow_all">Allow all</button>
-                <button id="route-rule-deny-all" type="button" class="link" data-i18n="ui.deny_all">Deny all</button>
-                <button id="route-rule-none" type="button" class="link" data-i18n="ui.clear">Clear</button>
-              </div>
-            </div>
-            <div id="route-rule-list" class="routing-list route-rule-list"></div>
-            <div class="selection-section">
-              <div class="small muted" data-i18n="ui.bind_api_keys">Assign API keys</div>
-              <div id="route-key-list" class="selection-list"></div>
-            </div>
-            <div class="row dialog-actions">
-              <button id="route-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
-              <button id="route-save" class="primary" type="button" data-i18n="ui.save">Save</button>
-            </div>
-          </dialog>
-        </section>
-
-        <section id="tab-prices" class="hidden">
           <div class="card">
-            <div class="row spread section-toolbar">
-              <h2><span data-i18n="ui.model_pricing">Model pricing</span><span class="price-unit" data-i18n="ui.per_1m_tokens">per 1M tokens</span></h2>
-              <div class="row section-actions">
-                <input id="price-filter" placeholder="Search models"  data-i18n-placeholder="ui.search_models"/>
-                <button id="price-reference-refresh" data-i18n="ui.update_references">Update references</button>
-                <button id="price-new" data-i18n="ui.add_pricing">Add pricing</button>
+            <div class="section-header">
+              <h2><span data-i18n="ui.model_pricing">Model pricing</span><span class="section-note" data-i18n="ui.per_1m_tokens">per 1M tokens</span></h2>
+              <div id="price-filters" class="filter-bar"></div>
+              <div class="section-actions">
+                <button id="price-reference-refresh" type="button" class="labeled-icon-button"><span data-lucide-icon="refresh" aria-hidden="true"></span><span data-i18n="ui.update_references">Update references</span></button>
+                <button id="price-new" type="button" class="labeled-icon-button"><span data-lucide-icon="plus" aria-hidden="true"></span><span data-i18n="ui.add_pricing">Add pricing</span></button>
               </div>
             </div>
             <div id="prices-body"></div>
             <p id="price-status" class="muted small table-footnote"></p>
           </div>
-        </section>
-
-        <section id="tab-request-events" class="hidden">
-          <div class="card event-list-card">
-            <div class="row spread section-toolbar">
-              <h2 data-i18n="ui.request_events">Request events</h2>
-              <div class="row section-actions event-card-actions">
-                <span class="native-select">
-                  <select id="request-event-model" aria-label="Filter by model" data-i18n-aria-label="ui.filter_by_model"> <option value="" data-i18n="ui.all_models">All models</option> </select>
-                </span>
-                <span class="native-select mask-select">
-                  <select id="request-event-source" aria-label="Filter by source" data-i18n-aria-label="ui.filter_by_source"> <option value="" data-i18n="ui.all_sources">All sources</option> </select>
-                </span>
-                <span class="native-select">
-                  <select id="request-event-status" aria-label="Filter by result" data-i18n-aria-label="ui.filter_by_result">
-                    <option value="" data-i18n="ui.all_results">All results</option>
-                    <option value="false" data-i18n="ui.succeeded">Succeeded</option>
-                    <option value="true" data-i18n="ui.failed">Failed</option>
-                  </select>
-                </span>
-                <button id="request-events-filter-clear" class="link" type="button" disabled data-i18n="ui.clear_filters">Clear filters</button>
-              </div>
-            </div>
-            <div id="request-events-body" class="event-list-region"></div>
-            <div class="event-list-footer"><span id="request-event-note" class="muted small"></span></div>
-          </div>
-        </section>
-
-        <section id="tab-errors" class="hidden">
-          <div class="card event-list-card">
-            <div class="row spread section-toolbar">
-              <h2 data-i18n="ui.error_events">Error events</h2>
-              <div class="row section-actions event-card-actions">
-                <span class="native-select"> <select id="error-model" aria-label="Filter by model" data-i18n-aria-label="ui.filter_by_model"> <option value="" data-i18n="ui.all_models">All models</option> </select> </span>
-                <span class="native-select mask-select"> <select id="error-source" aria-label="Filter by source" data-i18n-aria-label="ui.filter_by_source"> <option value="" data-i18n="ui.all_sources">All sources</option> </select> </span>
-                <span class="native-select">
-                  <select id="error-type" aria-label="Filter by error type" data-i18n-aria-label="ui.filter_by_error_type"> <option value="" data-i18n="ui.all_error_types">All error types</option> </select>
-                </span>
-                <button id="errors-filter-clear" class="link" type="button" disabled data-i18n="ui.clear_filters">Clear filters</button>
-              </div>
-            </div>
-            <div id="errors-body" class="event-list-region"></div>
-            <div class="event-list-footer"><span id="error-note" class="muted small"></span></div>
-          </div>
-        </section>
-
-        <section id="tab-auth-files" class="hidden">
-          <div class="card">
-            <div class="row spread section-toolbar">
-              <h2 data-i18n="ui.auth_files">Auth Files</h2>
-              <div class="row section-actions credential-filter-bar">
-                <div class="credential-filter-switches">
-                  <label class="toggle-filter">
-                    <input id="auth-enabled-only" type="checkbox" role="switch" checked />
-                    <span data-i18n="ui.enabled_only">Enabled only</span>
-                  </label>
-                  <label class="toggle-filter">
-                    <input id="auth-quota-estimate" type="checkbox" role="switch" />
-                    <span data-i18n="ui.quota_estimate">Quota estimate</span>
-                  </label>
-                </div>
-                <span class="native-select">
-                  <select id="auth-provider" aria-label="Filter by auth file category" data-i18n-aria-label="ui.filter_by_auth_file_category">
-                    <option value="" data-i18n="ui.all_categories">All categories</option>
-                    <option value="claude">Claude</option>
-                    <option value="antigravity">Antigravity</option>
-                    <option value="codex">Codex</option>
-                    <option value="xai">xAI</option>
-                    <option value="kimi">Kimi</option>
-                  </select>
-                </span>
-                <input id="auth-search" type="search" placeholder="Search auth files" autocomplete="off"  data-i18n-placeholder="ui.search_auth_files"/>
-                <button id="auth-refresh-filtered" class="labeled-icon-button" type="button" data-i18n="ui.update_quotas">Refresh quota</button>
-              </div>
-            </div>
-            <div id="auth-files-body" class="credential-list"></div>
-          </div>
-        </section>
-
-        <section id="tab-ai-providers" class="hidden">
-          <div class="card">
-            <div class="row spread section-toolbar">
-              <h2 data-i18n="ui.ai_providers">AI Providers</h2>
-              <div class="row section-actions credential-filter-bar">
-                <div class="credential-filter-switches">
-                  <label class="toggle-filter">
-                    <input id="ai-provider-enabled-only" type="checkbox" role="switch" checked />
-                    <span data-i18n="ui.enabled_only">Enabled only</span>
-                  </label>
-                </div>
-                <span class="native-select">
-                  <select id="ai-provider-type" aria-label="Filter by provider type" data-i18n-aria-label="ui.filter_by_ai_provider_type">
-                    <option value="" data-i18n="ui.all_types">All types</option>
-                  </select>
-                </span>
-                <input id="ai-provider-search" type="search" placeholder="Search AI providers" autocomplete="off"  data-i18n-placeholder="ui.search_ai_providers"/>
-                <button id="ai-provider-query-balances" class="labeled-icon-button" type="button" data-i18n="ui.query_balance">Query balance</button>
-              </div>
-            </div>
-            <div id="ai-providers-body" class="credential-list"></div>
-          </div>
-        </section>
-
-        <section id="tab-plugin-logs" class="hidden">
           <div class="card event-list-card plugin-log-card">
-            <div class="row spread section-toolbar">
-              <h2 data-i18n="ui.plugin_logs">Plugin logs</h2>
-              <div class="row section-actions">
-                <input id="plugin-log-filter" placeholder="Search loaded logs" class="wide-search"  data-i18n-placeholder="ui.search_loaded_logs"/>
-                <span class="native-select">
-                  <select id="plugin-log-level" aria-label="Filter by level" data-i18n-aria-label="ui.filter_by_level">
-                    <option value="all" data-i18n="ui.all_levels">All levels</option>
-                    <option value="debug" data-i18n="ui.debug">Debug</option>
-                    <option value="info" data-i18n="ui.info">Info</option>
-                    <option value="error" data-i18n="ui.error">Error</option>
-                  </select>
-                </span>
-                <button id="plugin-logs-clear" class="danger" data-i18n="ui.clear_logs">Clear logs</button>
-              </div>
+            <div class="section-header">
+              <h2><span data-i18n="ui.plugin_logs">Plugin logs</span><span id="plugin-log-count" class="count-badge"></span></h2>
+              <div id="plugin-log-filters" class="filter-bar"></div>
+              <div class="section-actions"><button id="plugin-logs-clear" type="button" class="labeled-icon-button danger"><span data-lucide-icon="trash-2" aria-hidden="true"></span><span data-i18n="ui.clear_logs">Clear logs</span></button></div>
             </div>
             <div id="plugin-logs-body" class="event-list-region"></div>
-            <div class="event-list-footer"><span id="plugin-log-note" class="muted small"></span></div>
           </div>
-        </section>
-      </main>
-
-      <main id="account-app" class="hidden">
-        <header class="head app-header">
-          <div class="app-title">
-            <h1><span data-lucide-icon="key" aria-hidden="true"></span><span data-i18n="ui.api_key_usage">API Key Usage</span></h1>
-            <span id="account-identity" class="muted mono mask-blur"></span>
-          </div>
-          <div class="standalone-actions" aria-label="Page actions" data-i18n-aria-label="ui.page_actions">
-            <button type="button" class="icon-action" data-page-action="theme" aria-label="Switch theme" data-i18n-aria-label="ui.switch_theme"></button>
-            <button type="button" class="icon-action" data-page-action="logout" aria-label="Sign out" data-i18n-aria-label="ui.sign_out"></button>
-          </div>
-        </header>
-        <div id="account-data-status" class="notice err" role="status"></div>
-        <section id="account-untracked" class="card account-empty hidden">
-          <h2 data-i18n="ui.no_billing_records_yet">No usage recorded yet</h2>
-          <p class="muted" data-i18n="ui.this_api_key_is_valid_but_the_plugin_has_not_received_any_attributable_usage_yet">This API key is valid. Usage will appear here after the plugin receives a usage record for it.</p>
-        </section>
-        <section id="account-content">
-          <div class="page-tabs-row">
-            <nav class="page-navigation" aria-label="API key views" data-i18n-aria-label="ui.api_key_views">
-              <div class="page-tab-switcher">
-                <div class="tabs">
-                  <button type="button" class="active" data-account-tab="subscription" data-i18n="ui.subscription">Subscription</button>
-                  <button type="button" data-account-tab="analysis" data-i18n="ui.analysis">Analysis</button>
-                  <button type="button" data-account-tab="request-events" data-i18n="ui.request_events">Request events</button>
-                  <button type="button" data-account-tab="errors" data-i18n="ui.error_events">Error events</button>
-                </div>
-                <span class="native-select page-tab-select">
-                  <select id="account-page-tab-select" aria-label="Select view" data-i18n-aria-label="ui.select_view"></select>
-                </span>
-              </div>
-              <div class="page-tab-tools">
-                <button
-                  id="account-privacy-mask"
-                  class="icon-action privacy-mask-button"
-                  type="button"
-                  aria-pressed="false"
-                  data-tip="Blur API keys, labels, and account emails"
-                  data-i18n-data-tip="ui.blur_api_keys_labels_and_account_emails"
-                ></button>
-                <button type="button" class="icon-action" data-page-action="refresh" aria-label="Refresh" data-i18n-aria-label="ui.refresh"></button>
-              </div>
-            </nav>
-            <div id="account-page-tab-actions" class="page-tab-actions hidden">
-              <div id="account-shared-time-filter" class="time-range-control hidden">
-                <button
-                  id="account-shared-time-trigger"
-                  class="time-range-trigger"
-                  type="button"
-                  aria-haspopup="dialog"
-                  aria-expanded="false"
-                >
-                  <span class="time-range-icon" data-lucide-icon="clock" aria-hidden="true"></span>
-                  <span id="account-shared-time-label" data-i18n="ui.last_30_days">Last 30 days</span>
-                  <span class="time-range-chevron" data-lucide-icon="chevron-down" aria-hidden="true"></span>
-                </button>
-                <div id="account-shared-time-popover" class="time-range-popover hidden" role="dialog" aria-label="Select time range" data-i18n-aria-label="ui.select_time_range"></div>
-              </div>
-              <span id="account-display-currency-control" class="native-select display-currency-control hidden">
-                <span class="native-select-icon" data-lucide-icon="circle-dollar-sign" aria-hidden="true"></span>
-                <select id="account-display-currency" aria-label="Display currency" data-i18n-aria-label="ui.display_currency"></select>
-              </span>
-              <span id="account-auto-refresh-control" class="native-select auto-refresh-control hidden">
-                <span class="native-select-icon" data-lucide-icon="timer" aria-hidden="true"></span>
-                <select id="account-auto-refresh" aria-label="Auto refresh interval" data-i18n-aria-label="ui.auto_refresh_interval"></select>
-              </span>
-              <div id="account-event-actions" class="event-actions hidden">
-                <button id="account-request-event-columns" class="labeled-icon-button hidden" type="button" aria-haspopup="dialog" data-i18n="ui.columns">Columns</button>
-                <button id="account-events-export" class="labeled-icon-button hidden" type="button" data-i18n="ui.export">Export</button>
-              </div>
-            </div>
-          </div>
-          <div id="account-shared-time-backdrop" class="time-range-backdrop hidden"></div>
-          <section id="account-tab-subscription">
-            <div class="stats account-subscription-stats">
-              <div class="card account-plan">
-                <div class="row spread">
-                  <h2 id="account-plan-name" data-i18n="ui.remaining_subscription_quota">Quota remaining</h2>
-                  <span id="account-plan-status" class="tag plain"></span>
-                </div>
-                <div id="account-windows"></div>
-              </div>
-              <div class="card account-plan">
-                <h2 data-i18n="ui.concurrency_limit">Concurrency limit</h2>
-                <b id="account-concurrency" class="account-plan-value">—</b>
-                <div class="muted small" data-i18n="ui.active_connections_concurrency_limit_for_this_api_key">In-flight requests&thinsp;/&thinsp;concurrency limit for this API key</div>
-              </div>
-            </div>
-            <div class="card" id="account-access-card"> <h2 data-i18n="ui.access_permissions">Access permissions</h2> <div id="account-access"></div> </div>
-            <div class="card"> <h2 data-i18n="ui.model_prices">Model prices</h2> <div id="account-models" class="account-models"></div> </div>
-          </section>
-          <section id="account-tab-analysis" class="hidden"><div id="account-analysis-body"></div></section>
-          <section id="account-tab-request-events" class="hidden">
-            <div class="card event-list-card">
-              <div class="row spread section-toolbar">
-                <h2 data-i18n="ui.request_events">Request events</h2>
-                <div class="row section-actions event-card-actions">
-                  <span class="native-select">
-                    <select id="account-request-event-model" aria-label="Filter by model" data-i18n-aria-label="ui.filter_by_model"> <option value="" data-i18n="ui.all_models">All models</option> </select>
-                  </span>
-                  <span class="native-select mask-select">
-                    <select id="account-request-event-source" aria-label="Filter by source" data-i18n-aria-label="ui.filter_by_source"> <option value="" data-i18n="ui.all_sources">All sources</option> </select>
-                  </span>
-                  <span class="native-select">
-                    <select id="account-request-event-status" aria-label="Filter by result" data-i18n-aria-label="ui.filter_by_result">
-                      <option value="" data-i18n="ui.all_results">All results</option>
-                      <option value="false" data-i18n="ui.succeeded">Succeeded</option>
-                      <option value="true" data-i18n="ui.failed">Failed</option>
-                    </select>
-                  </span>
-                  <button id="account-request-events-filter-clear" class="link" type="button" disabled data-i18n="ui.clear_filters">Clear filters</button>
-                </div>
-              </div>
-              <div id="account-request-events-body" class="event-list-region"></div>
-              <div class="event-list-footer"><span id="account-request-event-note" class="muted small"></span></div>
-            </div>
-          </section>
-          <section id="account-tab-errors" class="hidden">
-            <div class="card event-list-card">
-              <div class="row spread section-toolbar">
-                <h2 data-i18n="ui.error_events">Error events</h2>
-                <div class="row section-actions event-card-actions">
-                  <span class="native-select"> <select id="account-error-model"> <option value="" data-i18n="ui.all_models">All models</option> </select> </span>
-                  <span class="native-select mask-select"> <select id="account-error-source"> <option value="" data-i18n="ui.all_sources">All sources</option> </select> </span>
-                  <span class="native-select">
-                    <select id="account-error-type" aria-label="Filter by error type" data-i18n-aria-label="ui.filter_by_error_type"> <option value="" data-i18n="ui.all_error_types">All error types</option> </select>
-                  </span>
-                  <button id="account-errors-filter-clear" class="link" type="button" disabled data-i18n="ui.clear_filters">Clear filters</button>
-                </div>
-              </div>
-              <div id="account-errors-body" class="event-list-region"></div>
-              <div class="event-list-footer"><span id="account-error-note" class="muted small"></span></div>
-            </div>
-          </section>
-          <section id="account-tab-auth-files" class="hidden">
-            <div class="card">
-              <div class="row spread section-toolbar">
-                <h2 data-i18n="ui.auth_files">Auth Files</h2>
-                <div class="row section-actions credential-filter-bar">
-                  <div class="credential-filter-switches">
-                    <label class="toggle-filter">
-                      <input id="account-auth-enabled-only" type="checkbox" role="switch" checked />
-                      <span data-i18n="ui.enabled_only">Enabled only</span>
-                    </label>
-                  </div>
-                  <span class="native-select">
-                    <select id="account-auth-provider" aria-label="Filter by auth file category" data-i18n-aria-label="ui.filter_by_auth_file_category">
-                      <option value="" data-i18n="ui.all_categories">All categories</option>
-                      <option value="claude">Claude</option>
-                      <option value="antigravity">Antigravity</option>
-                      <option value="codex">Codex</option>
-                      <option value="xai">xAI</option>
-                      <option value="kimi">Kimi</option>
-                    </select>
-                  </span>
-                  <input id="account-auth-search" type="search" placeholder="Search auth files" autocomplete="off"  data-i18n-placeholder="ui.search_auth_files"/>
-                  <button id="account-auth-refresh-filtered" class="labeled-icon-button" type="button" data-i18n="ui.update_quotas">Refresh quota</button>
-                </div>
-              </div>
-              <div id="account-auth-files-body" class="credential-list"></div>
-              <p class="muted small table-footnote" data-i18n="ui.auth_file_usage_scope">Requests, tokens and costs cover only the current API key, not the auth file’s total usage.</p>
-            </div>
-          </section>
-          <section id="account-tab-ai-providers" class="hidden">
-            <div class="card">
-              <div class="row spread section-toolbar">
-                <h2 data-i18n="ui.ai_providers">AI Providers</h2>
-                <div class="row section-actions credential-filter-bar">
-                  <div class="credential-filter-switches">
-                    <label class="toggle-filter">
-                      <input id="account-ai-provider-enabled-only" type="checkbox" role="switch" checked />
-                      <span data-i18n="ui.enabled_only">Enabled only</span>
-                    </label>
-                  </div>
-                  <span class="native-select">
-                    <select id="account-ai-provider-type" aria-label="Filter by provider type" data-i18n-aria-label="ui.filter_by_ai_provider_type">
-                      <option value="" data-i18n="ui.all_types">All types</option>
-                    </select>
-                  </span>
-                  <input id="account-ai-provider-search" type="search" placeholder="Search AI providers" autocomplete="off"  data-i18n-placeholder="ui.search_ai_providers"/>
-                </div>
-              </div>
-              <div id="account-ai-providers-body" class="credential-list"></div>
-              <p class="muted small table-footnote" data-i18n="ui.ai_provider_usage_scope">Usage covers only the current API key. Balances reflect the last admin query.</p>
-            </div>
-          </section>
         </section>
       </main>
     </div>
     <footer class="page-footer">
       <span>© 2026 <a href="https://github.com/haowang02/cpa-plugin-key-billing" target="_blank" rel="noopener noreferrer">CPA Key Billing</a></span>
       <span>&thinsp;·&thinsp;<a href="https://github.com/haowang02/cpa-plugin-key-billing/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="ui.license">License</a></span>
-      <span>&thinsp;·&thinsp;<span data-i18n="ui.version">Version</span>: v1.4.15</span>
+      <span>&thinsp;·&thinsp;<span data-i18n="ui.version">Version</span>: v1.5.6</span>
     </footer>
 
-    <div id="notice" class="notice" popover="manual"></div>
+    <section id="toasts" class="toast-region" popover="manual" aria-label="Notifications" data-i18n-aria-label="ui.notifications"></section>
     <div id="hover-tooltip" class="hover-tooltip" popover="manual" role="tooltip" tabindex="0"></div>
 
-    <dialog id="price-dialog" class="settings-dialog">
+    <dialog id="plan-dialog" class="settings-dialog plan-dialog">
+      <h2 id="plan-dialog-title" data-i18n="ui.create_plan">Create plan</h2>
+      <div class="editor-state" role="alert"></div>
+      <input id="plan-id" type="hidden" />
+      <div class="plan-details">
+        <label class="field"> <span data-i18n="ui.plan_name">Plan name</span> <input id="plan-name" placeholder="Team quota"  data-i18n-placeholder="ui.team_quota"/> </label>
+        <label class="field"> <span data-i18n="ui.plan_type">Plan type</span>
+          <ui-select id="plan-type">
+            <option value="independent" data-i18n="ui.independent_cycles">Per-key schedule</option>
+            <option value="unified" data-i18n="ui.shared_cycles">Shared schedule</option>
+            <option value="shared" data-i18n="ui.shared_quota">Shared quota</option>
+          </ui-select>
+        </label>
+        <label class="field"> <span data-i18n="ui.currency">Currency</span> <ui-select id="plan-currency"></ui-select> </label>
+      </div>
+      <p id="plan-type-note" class="small muted"></p>
+      <div class="row spread plan-windows-heading">
+        <span class="small muted" data-i18n="ui.quota_windows">Quota windows</span>
+        <button id="plan-window-add" type="button" class="link small" data-i18n="ui.add_window">Add window</button>
+      </div>
+      <div id="plan-windows"></div>
+      <div class="selection-section">
+        <div class="small muted" data-i18n="ui.bind_api_keys">Assign API keys</div>
+        <div id="plan-key-list" class="selection-list"></div>
+      </div>
+      <div class="row dialog-actions">
+        <button id="plan-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
+        <button id="plan-save" class="primary" type="button" data-i18n="ui.save">Save</button>
+      </div>
+    </dialog>
+
+    <dialog id="route-dialog" class="settings-dialog route-dialog">
+      <h2 id="route-dialog-title" data-i18n="ui.create_rule">Create rule</h2>
+      <div class="editor-state" role="alert"></div>
+      <input id="route-id" type="hidden" />
+      <div class="route-form-toolbar">
+        <label class="field"> <span data-i18n="ui.rule_name">Rule name</span> <input id="route-name" placeholder="Codex auth files"  data-i18n-placeholder="ui.codex_auth_files"/> </label>
+        <label class="field"> <span data-i18n="ui.filter">Filter</span> <input id="route-rule-search" type="search" placeholder="Search models or credentials"  data-i18n-placeholder="ui.search_models_or_credentials"/> </label>
+        <div class="row compact-actions">
+          <button id="route-rule-all" type="button" class="link" data-i18n="ui.allow_all">Allow all</button>
+          <button id="route-rule-deny-all" type="button" class="link" data-i18n="ui.deny_all">Deny all</button>
+          <button id="route-rule-none" type="button" class="link" data-i18n="ui.clear">Clear</button>
+        </div>
+      </div>
+      <div id="route-rule-list" class="routing-list route-rule-list"></div>
+      <div class="selection-section">
+        <div class="small muted" data-i18n="ui.bind_api_keys">Assign API keys</div>
+        <div id="route-key-list" class="selection-list"></div>
+      </div>
+      <div class="row dialog-actions">
+        <button id="route-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
+        <button id="route-save" class="primary" type="button" data-i18n="ui.save">Save</button>
+      </div>
+    </dialog>
+
+    <dialog id="price-dialog" class="settings-dialog price-dialog">
       <h2 id="price-dialog-title" data-i18n="ui.edit_model_pricing">Edit model pricing</h2>
-      <div class="editor-state notice hidden"></div>
-      <label class="field"> <span data-i18n="ui.model_id">Model ID</span> <input class="mono price-dialog-model" id="price-model" placeholder="Model ID" maxlength="1024"  data-i18n-placeholder="ui.model_id"/> </label>
-      <div class="price-reference">
-        <label class="field"> <span data-i18n="ui.choose_reference_price">Use reference price</span> <input id="price-reference-search" placeholder="Search reference models" autocomplete="off"  data-i18n-placeholder="ui.search_reference_models"/> </label>
+      <div class="editor-state" role="alert"></div>
+      <div class="price-fields">
+        <label class="field price-wide-field"> <span data-i18n="ui.model_id">Model ID</span> <input class="mono" id="price-model" placeholder="Model ID" maxlength="1024"  data-i18n-placeholder="ui.model_id"/> </label>
+        <label class="field"> <span data-i18n="ui.currency">Currency</span> <ui-select id="price-currency"></ui-select> </label>
+        <label class="field price-wide-field"> <span data-i18n="ui.choose_reference_price">Use reference price</span> <input id="price-reference-search" placeholder="Search reference models" autocomplete="off"  data-i18n-placeholder="ui.search_reference_models"/> </label>
         <div id="price-reference-results" class="price-reference-results" aria-live="polite"></div>
       </div>
       <div class="price-fields">
-        <label class="field"> <span data-i18n="ui.currency">Currency</span>
-          <span class="native-select"><select id="price-currency"></select></span>
-        </label>
-        <span></span>
         <label class="field"> <span data-i18n="ui.input_1m_tokens">Input&thinsp;/&thinsp;1M tokens</span> <input id="price-in" type="number" step="any" min="0" value="0" /> </label>
         <label class="field"> <span data-i18n="ui.output_1m_tokens">Output&thinsp;/&thinsp;1M tokens</span> <input id="price-out" type="number" step="any" min="0" value="0" /> </label>
         <label class="field"> <span data-i18n="ui.cache_read_1m_tokens">Cache read&thinsp;/&thinsp;1M tokens</span> <input id="price-cr" type="number" step="any" min="0" /> </label>
         <label class="field"> <span data-i18n="ui.cache_write_1m_tokens">Cache write&thinsp;/&thinsp;1M tokens</span> <input id="price-cw" type="number" step="any" min="0" /> </label>
       </div>
+      <label class="switch-field"> <input id="price-images" type="checkbox" /> <span data-i18n="ui.separate_image_token_pricing">Separate image token pricing</span> </label>
+      <div id="price-image-fields" class="tier-fields hidden"><div class="price-fields">
+        <label class="field"><span data-i18n="ui.image_input_1m_tokens">Image input&thinsp;/&thinsp;1M tokens</span><input id="price-image-in" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+        <label class="field"><span data-i18n="ui.image_cache_read_1m_tokens">Image cache read&thinsp;/&thinsp;1M tokens</span><input id="price-image-cr" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+        <label class="field"><span data-i18n="ui.image_output_1m_tokens">Image output&thinsp;/&thinsp;1M tokens</span><input id="price-image-out" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+      </div></div>
+      <label class="switch-field"> <input id="price-audio" type="checkbox" /> <span data-i18n="ui.separate_audio_token_pricing">Separate audio token pricing</span> </label>
+      <div id="price-audio-fields" class="tier-fields hidden">
+        <div class="price-fields">
+          <label class="field"><span data-i18n="ui.audio_input_1m_tokens">Audio input&thinsp;/&thinsp;1M tokens</span><input id="price-audio-in" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+          <label class="field"><span data-i18n="ui.audio_cache_read_1m_tokens">Audio cache read&thinsp;/&thinsp;1M tokens</span><input id="price-audio-cr" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+          <label class="field"><span data-i18n="ui.audio_output_1m_tokens">Audio output&thinsp;/&thinsp;1M tokens</span><input id="price-audio-out" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+        </div>
+        <p class="muted small price-modality-note" data-i18n="ui.audio_pricing_hint">Leave a field blank to inherit its rate or enter 0 for free usage. If CPA omits audio details, the input, cache read or output rate applies.</p>
+      </div>
       <label class="switch-field"> <input id="price-tiered" type="checkbox" /> <span data-i18n="ui.enable_long_context_tiered_pricing">Enable long-context tiered pricing</span> </label>
-      <div id="price-tier-fields" class="price-fields tier-fields hidden">
-        <label class="field"> <span data-i18n="ui.long_context_threshold_input_tokens">Long-context threshold (input tokens)</span> <input id="price-tier-threshold" type="number" step="1" min="1" value="272000" /> </label>
-        <span></span>
-        <label class="field"> <span data-i18n="ui.long_context_input_1m_tokens">Long-context input&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-in" type="number" step="any" min="0" value="0" /> </label>
-        <label class="field"> <span data-i18n="ui.long_context_output_1m_tokens">Long-context output&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-out" type="number" step="any" min="0" value="0" /> </label>
-        <label class="field"> <span data-i18n="ui.long_context_cache_read_1m_tokens">Long-context cache read&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-cr" type="number" step="any" min="0" /> </label>
-        <label class="field"> <span data-i18n="ui.long_context_cache_write_1m_tokens">Long-context cache write&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-cw" type="number" step="any" min="0" /> </label>
+      <div id="price-tier-fields" class="tier-fields hidden">
+        <div class="price-fields">
+          <label class="field"> <span data-i18n="ui.long_context_threshold_input_tokens">Long-context threshold (input tokens)</span> <input id="price-tier-threshold" type="number" step="1" min="1" value="272000" /> </label>
+        </div>
+        <div class="price-fields">
+          <label class="field"> <span data-i18n="ui.long_context_input_1m_tokens">Long-context input&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-in" type="number" step="any" min="0" value="0" /> </label>
+          <label class="field"> <span data-i18n="ui.long_context_output_1m_tokens">Long-context output&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-out" type="number" step="any" min="0" value="0" /> </label>
+          <label class="field"> <span data-i18n="ui.long_context_cache_read_1m_tokens">Long-context cache read&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-cr" type="number" step="any" min="0" /> </label>
+          <label class="field"> <span data-i18n="ui.long_context_cache_write_1m_tokens">Long-context cache write&thinsp;/&thinsp;1M tokens</span> <input id="price-tier-cw" type="number" step="any" min="0" /> </label>
+        </div>
       </div>
       <div class="row dialog-actions"> <button id="price-cancel" data-i18n="ui.cancel">Cancel</button> <button id="price-save" class="primary" data-i18n="ui.save">Save</button> </div>
     </dialog>
 
     <dialog id="action-dialog">
       <h2 id="action-dialog-title"></h2>
-      <div class="editor-state notice hidden"></div>
-      <div id="action-content" class="muted small" style="white-space: pre-line"></div>
+      <div class="editor-state" role="alert"></div>
+      <div id="action-content" class="muted small"></div>
       <input id="action-input" class="dialog-input" />
       <div class="row dialog-actions"> <button id="action-cancel" data-i18n="ui.cancel">Cancel</button> <button id="action-confirm" class="primary" data-i18n="ui.confirm">Confirm</button> </div>
     </dialog>
 
-    <dialog id="events-clear-dialog" class="event-cleanup-dialog" aria-labelledby="events-clear-title" aria-describedby="events-clear-hint">
+    <dialog id="events-clear-dialog" aria-labelledby="events-clear-title" aria-describedby="events-clear-hint">
       <h2 id="events-clear-title" data-i18n="ui.clear_request_events">Clear request events</h2>
-      <div class="editor-state notice hidden"></div>
+      <div class="editor-state" role="alert"></div>
       <div class="event-cleanup-fields">
         <label class="field">
           <span data-i18n="ui.cleanup_range">Cleanup range</span>
-          <span class="native-select"><select id="events-clear-range"></select></span>
+          <ui-select id="events-clear-range"></ui-select>
         </label>
-        <label id="events-clear-days-field" class="event-cleanup-age hidden">
+        <label id="events-clear-days-field" class="field event-cleanup-age hidden">
           <input id="events-clear-days" type="number" inputmode="numeric" min="1" max="106751" step="1" value="30" required disabled aria-label="Custom age in days" data-i18n-aria-label="ui.cleanup_age_days" />
           <span data-i18n="ui.days_ago">days ago</span>
         </label>
       </div>
-      <p id="events-clear-hint" class="muted small" data-i18n="ui.event_cleanup_hint">Deletes matching records and linked errors for all API keys. This cannot be undone.</p>
+      <p id="events-clear-hint" class="muted small" data-i18n="ui.event_cleanup_hint">Deletes request events in the selected range and their linked errors. This cannot be undone.</p>
       <div class="row dialog-actions">
         <button data-i18n="ui.cancel">Cancel</button>
         <button id="events-clear-confirm" class="primary danger" data-i18n="ui.confirm_cleanup">Clear events</button>
@@ -602,7 +341,7 @@
     <dialog id="request-event-columns-dialog" class="settings-dialog list-dialog column-settings-dialog" aria-labelledby="request-event-columns-title" aria-describedby="request-event-columns-hint">
       <h2 id="request-event-columns-title" data-i18n="ui.columns">Columns</h2>
       <p id="request-event-columns-hint" data-i18n="ui.request_event_columns_hint">Choose the columns to show and drag them to reorder the table.</p>
-      <div class="editor-state notice hidden"></div>
+      <div class="editor-state" role="alert"></div>
       <div id="request-event-columns-list" class="column-settings"></div>
       <p id="request-event-columns-status" class="visually-hidden" aria-live="polite"></p>
       <div class="row dialog-actions">
@@ -614,8 +353,11 @@
 
     <dialog id="credential-dialog" aria-labelledby="credential-dialog-title">
       <h2 id="credential-dialog-title"></h2>
-      <div class="editor-state notice hidden"></div>
-      <label class="field"><span data-i18n="ui.label">Label</span><input id="credential-note" type="text" autocomplete="off" placeholder="Leave empty to clear the label" data-i18n-placeholder="ui.clear_label_placeholder" /></label>
+      <div class="editor-state" role="alert"></div>
+      <div class="credential-note-row">
+        <label class="field"><span data-i18n="ui.label">Label</span><input id="credential-note" type="text" autocomplete="off" placeholder="Leave empty to clear the label" data-i18n-placeholder="ui.clear_label_placeholder" /></label>
+        <label class="field"><span data-i18n="ui.test_model">Test model</span><ui-select id="credential-test-model" searchable aria-label="Test model" data-i18n-aria-label="ui.test_model"></ui-select></label>
+      </div>
       <div class="credential-editor-fields">
         <div class="credential-editor-control">
           <label class="field">
@@ -646,7 +388,7 @@
     <dialog id="auth-drawer" class="drawer" aria-labelledby="auth-drawer-title">
       <header class="drawer-header">
         <div id="auth-drawer-identity" class="drawer-identity"></div>
-        <button id="auth-drawer-close" type="button" class="labeled-icon-button round-icon-button" aria-label="Close" data-i18n-aria-label="ui.close"></button>
+        <button id="auth-drawer-close" type="button" class="icon-action" aria-label="Close" data-i18n-aria-label="ui.close"></button>
       </header>
       <div class="drawer-body">
         <section class="drawer-section" aria-labelledby="auth-drawer-usage-title">
@@ -656,15 +398,15 @@
         </section>
         <section id="auth-drawer-reset-section" class="drawer-section" aria-labelledby="auth-drawer-reset-title">
           <div class="drawer-section-head">
-            <h3 id="auth-drawer-reset-title"><span data-i18n="ui.manual_resets">Manual resets</span><span id="auth-drawer-reset-count" class="auth-reset-count-badge"></span></h3>
+            <h3 id="auth-drawer-reset-title"><span data-i18n="ui.manual_resets">Manual resets</span><span id="auth-drawer-reset-count" class="count-badge"></span></h3>
             <button id="auth-drawer-reset" type="button" class="labeled-icon-button"></button>
           </div>
           <div id="auth-drawer-resets"></div>
         </section>
         <section class="drawer-section" aria-labelledby="auth-drawer-windows-title">
           <h3 id="auth-drawer-windows-title" data-i18n="ui.quota_windows">Quota windows</h3>
-          <div id="auth-drawer-window-switch" class="segmented-control" role="tablist" aria-labelledby="auth-drawer-windows-title"></div>
-          <div id="auth-drawer-periods" role="tabpanel" aria-labelledby="auth-drawer-windows-title"></div>
+          <div id="auth-drawer-window-switch"></div>
+          <div id="auth-drawer-periods"></div>
         </section>
       </div>
     </dialog>
@@ -672,7 +414,7 @@
     <dialog id="route-picker" class="settings-dialog list-dialog route-picker" aria-labelledby="route-picker-title" aria-describedby="route-picker-identity">
       <h2 id="route-picker-title" data-i18n="ui.edit_api_key_routing_rules">Edit API key routing rules</h2>
       <p id="route-picker-identity" class="mask-blur"></p>
-      <div id="route-picker-notice" class="editor-state notice hidden"></div>
+      <div class="editor-state" role="alert"></div>
       <div class="route-form-toolbar">
         <input id="route-picker-search" type="search" placeholder="Search routing rules, upstream credentials, or models" aria-label="Search routing rules, upstream credentials, or models" autocomplete="off"  data-i18n-placeholder="ui.search_routing_rules_upstream_credentials_or_models" data-i18n-aria-label="ui.search_routing_rules_upstream_credentials_or_models"/>
         <div class="row compact-actions">
@@ -694,28 +436,41 @@
       /*core.js*/
       /*format.js*/
       /*components.js*/
+      /*tooltip.js*/
+      /*notice.js*/
+      /*choice-menu.js*/
+      /*select.js*/
+      /*filters.js*/
       /*sortable.js*/
       /*data.js*/
+      /*date-time.js*/
       /*time-range.js*/
       /*model-usage.js*/
       /*credentials.js*/
+      /*credential-table.js*/
       /*credential-editor.js*/
+      /*credential-actions.js*/
       /*table-selection.js*/
       /*keys.js*/
       /*routing.js*/
+      /*quota.js*/
       /*plans.js*/
       /*prices.js*/
       /*analysis.js*/
+      /*analysis-trend.js*/
       /*events.js*/
       /*request-events.js*/
       /*error-events.js*/
       /*logs.js*/
+      /*auth-quota.js*/
       /*auth-files.js*/
       /*auth-drawer.js*/
       /*ai-provider-config.js*/
       /*ai-balances.js*/
       /*ai-providers.js*/
       /*account.js*/
+      /*pages.js*/
+      /*toolbar.js*/
       /*app.js*/
     </script>
   </body>

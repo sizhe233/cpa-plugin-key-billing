@@ -9,11 +9,10 @@ function openAuthDrawer(file, account) {
   renderAuthDrawerHistory();
   $("auth-drawer").showModal();
   guard(loadAuthDrawerHistory);
-  // Manual resets come only from a quota query.
-  const ui = authUI(account);
+  // Manual resets are only known after a quota query.
   if (
-    AUTH_RESET_PROVIDERS.includes(file.category) && canRefreshAuthQuota(file) && !ui.owner.authQuotas.has(file.auth_index) &&
-    ui.bulk.dataset.loading !== "true"
+    AUTH_RESET_PROVIDERS.includes(file.category) && canRefreshAuthQuota(file) && !file.quota?.fetched_at &&
+    !authUI(account).owner.authQuotaBatch
   )
     guard(() => refreshAuthQuota(file, account));
 }
@@ -56,9 +55,9 @@ function renderAuthDrawerFile() {
 function renderAuthDrawerResets(file, account) {
   $("auth-drawer-reset-section").classList.toggle("hidden", !AUTH_RESET_PROVIDERS.includes(file.category));
   const owner = authUI(account).owner;
-  const result = owner.authQuotas.get(file.auth_index);
+  const queried = file.quota?.fetched_at ? file.quota : null;
   const error = owner.authQuotaErrors.get(file.auth_index);
-  const count = result?.rate_limit_reset_credits_available_count;
+  const count = authQuotaResets(queried).count;
   setText($("auth-drawer-reset-count"), count != null ? int(count) : "");
   const reset = $("auth-drawer-reset");
   reset.classList.toggle("hidden", account && resources.account.profile.value?.can_reset_auth_quota !== true);
@@ -67,11 +66,11 @@ function renderAuthDrawerResets(file, account) {
   const status = (text) => el("div", { class: "muted small", text });
   const content = owner.authQuotaLoading.has(file.auth_index)
     ? status(m("ui.updating_quotas"))
-    : error && !result
+    : error && !queried
       ? el("div", { class: "credential-error", text: error })
-      : !result
+      : !queried
         ? status(authQuotaRefreshTitle(file) || m("ui.refresh_to_query_quota"))
-        : (renderAuthResetCredits(file, result) ?? (count === 0 ? status(m("ui.no_manual_resets_available")) : null));
+        : (renderAuthResetCredits(file, queried) ?? (count === 0 ? status(m("ui.no_manual_resets_available")) : null));
   $("auth-drawer-resets").replaceChildren(...(content ? [content] : []));
 }
 
@@ -81,12 +80,9 @@ function renderAuthDrawerHistory() {
   switcher.classList.toggle("hidden", !history?.windows.length);
   if (!history) {
     $("auth-drawer-usage").replaceChildren(
-      ...(error
-        ? [
-            el("div", { class: "credential-error", text: error }),
-            el("button", { class: "retry-button", onclick: () => retryAuthDrawerHistory() }, m("ui.retry"))
-          ]
-        : [el("div", { class: "muted small", text: m("ui.loading") })])
+      error
+        ? notice(error, "error", el("button", { type: "button", onclick: retryAuthDrawerHistory }, m("ui.retry")))
+        : el("div", { class: "muted small", text: m("ui.loading") })
     );
     $("auth-drawer-models").replaceChildren();
     switcher.replaceChildren();
@@ -97,19 +93,15 @@ function renderAuthDrawerHistory() {
   renderAuthDrawerModels();
   if (authDrawer.window >= history.windows.length) authDrawer.window = 0;
   switcher.replaceChildren(
-    ...history.windows.map((window, index) =>
-      el(
-        "button",
-        {
-          type: "button",
-          role: "tab",
-          onclick: () => {
-            authDrawer.window = index;
-            renderAuthDrawerPeriods();
-          }
-        },
-        quotaLabels(window).full
-      )
+    segmentedControl(
+      m("ui.quota_windows"),
+      history.windows.map((window, index) => ({ value: index, label: quotaLabel(window) })),
+      authDrawer.window,
+      (index) => {
+        authDrawer.window = index;
+        renderAuthDrawerPeriods();
+      },
+      { fill: true }
     )
   );
   renderAuthDrawerPeriods();
@@ -157,36 +149,12 @@ function renderAuthDrawerModels() {
 
 function renderAuthDrawerPeriods() {
   const { history, window: selected, account, file } = authDrawer;
-  for (const [index, button] of Array.from($("auth-drawer-window-switch").children).entries()) {
-    button.classList.toggle("active", index === selected);
-    button.setAttribute("aria-selected", String(index === selected));
-  }
   const window = history.windows[selected];
   $("auth-drawer-periods").replaceChildren(
     window
       ? el("div", { class: "quota-period-list" }, window.periods.map((period) => renderQuotaPeriod(period, file.category, account)))
       : el("div", { class: "muted small", text: m("ui.no_quota_windows_reported") })
   );
-}
-
-// Tag tones for the plan labels the backend reports, per provider: a Claude Pro is not a Codex Pro 200.
-// Antigravity reports its upstream tier name as is.
-const AUTH_PLAN_TONES = {
-  codex: {
-    elite: ["pro500", "pro200"],
-    premium: ["pro100", "businesspremium"],
-    info: ["plus"],
-    ok: ["go"],
-    business: ["business", "enterprise", "enterpriseautomation"]
-  },
-  claude: { premium: ["max"], info: ["pro"], business: ["team"] },
-  antigravity: { elite: ["ultra", "googleaiultra"], premium: ["ultralite", "googleaiultralite"], info: ["pro", "googleaipro"] },
-  xai: { premium: ["paid"] }
-};
-
-function authPlanTone(category, plan) {
-  const key = plan.toLowerCase().replace(/[^a-z0-9]/g, "");
-  return Object.entries(AUTH_PLAN_TONES[category] || {}).find(([, plans]) => plans.includes(key))?.[0] || "plain";
 }
 
 // Estimates need the usage of every request, which API key views do not have.
@@ -218,14 +186,7 @@ function renderQuotaPeriod(period, category, account) {
       ),
       !account && usage(m("ui.quota_projected"), renderQuotaMetrics(period.usage, quotaEstimateScale(period.used_percent, period.usage))),
       period.plans?.length > 0 &&
-        el(
-          "span",
-          { class: "quota-period-plans" },
-          period.plans.flatMap((plan, index) => [
-            index > 0 && "→",
-            el("span", { class: "tag " + authPlanTone(category, plan), text: plan })
-          ])
-        )
+        el("span", { class: "quota-period-plans" }, period.plans.flatMap((plan, index) => [index > 0 && "→", authPlanTag(category, plan)]))
     )
   );
 }

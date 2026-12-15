@@ -32,8 +32,7 @@ function metricTag(metrics, accessibleLabel) {
   );
 }
 
-// Replace a display collection while retaining its scroll position.
-// Paged lists also use the returned row container to append new entries.
+// Returns the row container, which paged lists append to.
 function renderCollection(target, items, { render, headers, attrs, selection, empty = m("ui.no_data") }) {
   if (selection) selection.update(target, items);
   const top = target.scrollTop, left = target.scrollLeft;
@@ -72,6 +71,8 @@ function renderCollection(target, items, { render, headers, attrs, selection, em
         )
       : rows;
   }
+  // WebKit lays out a query container before styling inserted rows; holding the height stops the scroll offset from clamping.
+  target.style.minBlockSize = target.offsetHeight + "px";
   target.replaceChildren(
     ...(selection && items.length
       ? [el("label", { class: "selection-mobile" }, selection.checkbox(), el("span", { text: m("ui.select_all_visible") }))]
@@ -82,25 +83,11 @@ function renderCollection(target, items, { render, headers, attrs, selection, em
   if (headers) content.scrollLeft = tableLeft;
   target.scrollTop = top;
   target.scrollLeft = left;
+  target.style.minBlockSize = "";
   refreshHoverTooltip();
   return rows;
 }
-let noticeTimer = 0;
-function hideNotice() {
-  clearTimeout(noticeTimer);
-  const node = $("notice");
-  node.className = "notice";
-  if (node.hidePopover && node.matches(":popover-open")) node.hidePopover();
-}
 
-function notify(message, kind) {
-  const node = $("notice");
-  setText(node, message);
-  node.className = "notice show " + (kind || "ok");
-  if (node.showPopover && !node.matches(":popover-open")) { node.showPopover(); }
-  clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(hideNotice, kind === "err" ? 9000 : 4000);
-}
 async function fail(err) {
   if (err instanceof StaleRequestError) return;
   if (err instanceof AuthError) {
@@ -110,7 +97,7 @@ async function fail(err) {
     if (generation === sessionGeneration) showGate(role, err.message);
     return;
   }
-  notify(err.message || String(err), "err");
+  notify(err.message || String(err), "error");
 }
 async function guard(fn) { try { await fn(); } catch (err) { await fail(err); } }
 
@@ -154,7 +141,7 @@ function openEditor(id, kind, initialize) {
   try {
     editor.data = kind ? editorData(kind) : undefined;
     editor.initial = initialize(editor.data);
-    editor.notice.className = "editor-state notice hidden";
+    editor.notice.replaceChildren();
     updateEditorControls(editor);
     dialog.showModal();
     dialog.querySelector("input:not([type=hidden]):not(.hidden):enabled")?.focus();
@@ -168,16 +155,13 @@ async function submitEditor(id, save, pendingLabel = m("ui.saving")) {
   const label = window.billingI18n.boundText(editor.button);
   updateEditorControls(editor);
   setText(editor.button, pendingLabel);
-  editor.notice.className = "editor-state notice hidden";
+  editor.notice.replaceChildren();
   try {
     const saved = await save(editor);
     if (saved !== false && editorCurrent(editor)) editor.dialog.close();
   } catch (error) {
     if (error instanceof AuthError || error instanceof StaleRequestError) return fail(error);
-    if (editorCurrent(editor)) {
-      editor.notice.className = "editor-state notice err show";
-      setText(editor.notice, error.message || String(error));
-    }
+    if (editorCurrent(editor)) editor.notice.replaceChildren(notice(error.message || String(error), "error"));
   } finally {
     editor.saving = false;
     if (editors.get(editor.dialog) === editor) {
@@ -205,19 +189,37 @@ for (const id of [
 
 // @license Lucide Icons - ISC; SVG assets are embedded locally.
 const LUCIDE_ICONS = {
-  "trash-2": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M10 10v7M14 10v7"/></svg>`,
+  type: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-type"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/></svg>`,
+  image: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-image"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`,
+  "audio-lines": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-audio-lines"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>`,
+
   "info": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`,
   "pencil": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/></svg>`,
   "circle-check": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-check"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></svg>`,
+  "circle-alert": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-alert"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>`,
+  "triangle-alert": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-triangle-alert"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
   "route": `<svg class="lucide lucide-route" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>`,
   "astroid": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-astroid"><path d="M12.983 21.186a1 1 0 0 1-1.966 0 10 10 0 0 0-8.203-8.203 1 1 0 0 1 0-1.966 10 10 0 0 0 8.203-8.203 1 1 0 0 1 1.966 0 10 10 0 0 0 8.203 8.203 1 1 0 0 1 0 1.966 10 10 0 0 0-8.203 8.203"/></svg>`,
+  "trash-2": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M10 10v7M14 10v7"/></svg>`,
+  logout: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-log-out"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></svg>`,
+  download: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-download"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>`,
+  "columns-3-cog": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-columns-3-cog"><path d="M10.6 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5.6"/><path d="m14.305 19.53.923-.382"/><path d="M15 3v7.6"/><path d="m15.229 16.852-.924-.383"/><path d="m16.852 15.228-.383-.923"/><path d="m16.852 20.772-.383.924"/><path d="m19.148 15.228.383-.923"/><path d="m19.53 21.696-.382-.924"/><path d="m20.773 16.852.922-.383"/><path d="m20.773 19.148.922.383"/><path d="M9 3v18"/><circle cx="18" cy="18" r="3"/></svg>`,
+  search: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-search"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`,
+  "toggle-right": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-toggle-right"><rect width="20" height="12" x="2" y="6" rx="6" ry="6"/><circle cx="16" cy="12" r="2"/></svg>`,
+  "flask-conical": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-flask-conical"><path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/><path d="M6.453 15h11.094"/><path d="M8.5 2h7"/></svg>`,
+  tag: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-tag"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>`,
+  shapes: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-shapes"><path d="M8.3 10a.7.7 0 0 1-.626-1.079L11.4 3a.7.7 0 0 1 1.198-.043L16.3 8.9a.7.7 0 0 1-.572 1.1Z"/><rect x="3" y="14" width="7" height="7" rx="1"/><circle cx="17.5" cy="17.5" r="3.5"/></svg>`,
+  logs: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-logs"><path d="M3 5h1"/><path d="M3 12h1"/><path d="M3 19h1"/><path d="M8 5h1"/><path d="M8 12h1"/><path d="M8 19h1"/><path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/></svg>`,
+  import: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-import"><path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M8 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-4"/></svg>`,
+  gauge: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-gauge"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>`,
+  wallet: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-wallet"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>`,
+  plus: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-plus"><path d="M5 12h14"/><path d="M12 5v14"/></svg>`,
+  ellipsis: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-ellipsis"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>`,
   x: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
   refresh: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-rotate-cw"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>`,
   sun: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`,
   "sun-moon": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun-moon"><path d="M12 2v2"/><path d="M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715"/><path d="M16 12a4 4 0 0 0-4-4"/><path d="m19 5-1.256 1.256"/><path d="M20 12h2"/></svg>`,
   moon: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-moon"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>`,
-  logout: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-log-out"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></svg>`,
-  download: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-download"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>`,
   "arrow-left-right": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-left-right"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>`,
   copy: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-copy"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`,
   check: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-check"><path d="M20 6 9 17l-5-5"/></svg>`,
@@ -225,7 +227,6 @@ const LUCIDE_ICONS = {
   "chevron-down": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-down"><path d="m6 9 6 6 6-6"/></svg>`,
   globe: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-globe"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>`,
   clock: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-clock"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>`,
-  timer: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-timer"><line x1="10" x2="14" y1="2" y2="2"/><line x1="12" x2="15" y1="14" y2="11"/><circle cx="12" cy="14" r="8"/></svg>`,
   eye: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-eye"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`,
   "eye-off": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-eye-off"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`,
   key: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-key-round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>`,
@@ -237,8 +238,11 @@ const LUCIDE_ICONS = {
   "equal-not": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-equal-not"><line x1="5" x2="19" y1="9" y2="9"/><line x1="5" x2="19" y1="15" y2="15"/><line x1="19" x2="5" y1="5" y2="19"/></svg>`,
   "square-text": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-square-text"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 8h8"/><path d="M7 12h10"/><path d="M7 16h6"/></svg>`,
   "circle-dollar-sign": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-dollar-sign"><circle cx="12" cy="12" r="10"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8"/><path d="M12 18V6"/></svg>`,
-  "columns-3-cog": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-columns-3-cog"><path d="M10.6 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5.6"/><path d="m14.305 19.53.923-.382"/><path d="M15 3v7.6"/><path d="m15.229 16.852-.924-.383"/><path d="m16.852 15.228-.383-.923"/><path d="m16.852 20.772-.383.924"/><path d="m19.148 15.228.383-.923"/><path d="m19.53 21.696-.382-.924"/><path d="m20.773 16.852.922-.383"/><path d="m20.773 19.148.922.383"/><path d="M9 3v18"/><circle cx="18" cy="18" r="3"/></svg>`,
-  "grip-vertical": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-grip-vertical"><circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/></svg>`
+  "grip-vertical": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-grip-vertical"><circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/></svg>`,
+  power: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-power"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>`,
+  "power-off": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-power-off"><path d="M18.36 6.64A9 9 0 0 1 20.77 15"/><path d="M6.16 6.16a9 9 0 1 0 12.68 12.68"/><path d="M12 2v4"/><path d="m2 2 20 20"/></svg>`,
+  "square-activity": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-square-activity"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M17 12h-2l-2 5-2-10-2 5H7"/></svg>`,
+  "loader-circle": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-loader-circle"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
 };
 
 function actionIcon(name, className = "") {
@@ -292,7 +296,6 @@ async function copyText(text) {
   }
 }
 
-// read may resolve the text asynchronously when the button is pressed.
 function copyButton(label, read, attrs) {
   const button = el(
     "button",
@@ -322,150 +325,6 @@ function copyButton(label, read, attrs) {
   return button;
 }
 
-let hoverTooltipAnchor = null;
-let hoverTooltipPoint = null;
-let hoverTooltipSource = "keyboard";
-let hoverTooltipTimer = 0;
-// Popover focus changes fire focusin synchronously.
-let hoverTooltipTransitioning = false;
-
-function closeHoverTooltip() {
-  clearTimeout(hoverTooltipTimer);
-  hoverTooltipTimer = 0;
-  if (hoverTooltipAnchor) {
-    const describedBy = (hoverTooltipAnchor.getAttribute("aria-describedby") || "").split(/\s+/)
-      .filter((id) => id && id !== "hover-tooltip");
-    if (describedBy.length) hoverTooltipAnchor.setAttribute("aria-describedby", describedBy.join(" "));
-    else hoverTooltipAnchor.removeAttribute("aria-describedby");
-  }
-  hoverTooltipAnchor = null;
-  const tooltip = $("hover-tooltip");
-  if (tooltip.matches(":popover-open")) {
-    hoverTooltipTransitioning = true;
-    try { tooltip.hidePopover(); } finally { hoverTooltipTransitioning = false; }
-  }
-}
-
-function scheduleHoverTooltipClose(next) {
-  const tooltip = $("hover-tooltip");
-  if (next && (tooltip.contains(next) || hoverTooltipAnchor?.contains(next))) return;
-  if (hoverTooltipSource === "touch") return;
-  clearTimeout(hoverTooltipTimer);
-  if (next?.closest?.("button, input, select, textarea, a[href]")) closeHoverTooltip();
-  else hoverTooltipTimer = setTimeout(closeHoverTooltip, 150);
-}
-
-function hoverTooltipProps(content, enabled = Boolean(content)) {
-  return { tabindex: enabled ? "0" : null, tooltip: enabled ? content : null };
-}
-
-function refreshHoverTooltip() {
-  if (!hoverTooltipAnchor) return;
-  const anchor = hoverTooltipAnchor.isConnected
-    ? hoverTooltipAnchor
-    : hoverTooltipPoint && document.elementFromPoint(hoverTooltipPoint.x, hoverTooltipPoint.y)?.closest("[data-tip]");
-  if (anchor) showHoverTooltip(anchor, { point: hoverTooltipPoint, source: hoverTooltipSource }); else closeHoverTooltip();
-}
-
-function showHoverTooltip(anchor, { point = null, source = "keyboard" } = {}) {
-  if (hoverTooltipTransitioning) return;
-  const render = tooltipContents.get(anchor);
-  const text = anchor.dataset.tip || anchor.getAttribute("aria-label");
-  const masked = anchor.closest(".mask-blur") || anchor.querySelector(".mask-blur");
-  const content = render ? render() : text ? [el("div", { class: "hover-tooltip-body" + (masked ? " mask-blur" : ""), text })] : null;
-  closeHoverTooltip();
-  if (anchor.hasAttribute("data-tip-overflow") && anchor.scrollWidth <= anchor.clientWidth + 1) return;
-  if (!content?.length) return;
-  const tooltip = $("hover-tooltip");
-  // A modal dialog makes the rest of the document inert, so the tooltip opens inside the anchor's dialog.
-  (anchor.closest("dialog") || document.body).append(tooltip);
-  hoverTooltipAnchor = anchor;
-  hoverTooltipPoint = point;
-  hoverTooltipSource = source;
-  const describedBy = anchor.getAttribute("aria-describedby");
-  anchor.setAttribute("aria-describedby", [describedBy, tooltip.id].filter(Boolean).join(" "));
-  tooltip.replaceChildren(...content);
-  tooltip.style.maxHeight = "";
-  hoverTooltipTransitioning = true;
-  try { tooltip.showPopover(); } finally { hoverTooltipTransitioning = false; }
-  tooltip.scrollTop = 0;
-  positionHoverTooltip(anchor);
-}
-
-function positionHoverTooltip(anchor) {
-  positionAnchoredPopover($("hover-tooltip"), anchor, { align: "center", side: "top", gap: 8, maxHeight: "min(320px, 55dvh)" });
-}
-
-document.addEventListener("pointerover", (event) => {
-  const tooltip = $("hover-tooltip");
-  if (tooltip.contains(event.target)) {
-    clearTimeout(hoverTooltipTimer);
-    return;
-  }
-  if (event.pointerType === "touch") return;
-  const anchor = event.target.closest("[data-tip]");
-  if (anchor === hoverTooltipAnchor) {
-    clearTimeout(hoverTooltipTimer);
-    return;
-  }
-  if (anchor) showHoverTooltip(anchor, { point: { x: event.clientX, y: event.clientY }, source: "mouse" });
-  else scheduleHoverTooltipClose(event.target);
-});
-document.addEventListener("pointerout", (event) => { if (event.pointerType !== "touch") scheduleHoverTooltipClose(event.relatedTarget); });
-document.addEventListener("focusin", (event) => {
-  if ($("hover-tooltip").contains(event.target)) {
-    clearTimeout(hoverTooltipTimer);
-    return;
-  }
-  const anchor = event.target.closest("[data-tip]");
-  if (anchor && !hoverTooltipTransitioning) {
-    queueMicrotask(() => {
-      if (anchor.contains(document.activeElement) && !(anchor === hoverTooltipAnchor && hoverTooltipSource === "touch"))
-        showHoverTooltip(anchor);
-    });
-  }
-});
-document.addEventListener("focusout", (event) => scheduleHoverTooltipClose(event.relatedTarget));
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Tab") closeHoverTooltip();
-  if (event.key === "Escape" && hoverTooltipAnchor) {
-    event.preventDefault();
-    closeHoverTooltip();
-  } else if (event.key === "ArrowDown" && tooltipContents.has(event.target)) {
-    event.preventDefault();
-    showHoverTooltip(event.target);
-    $("hover-tooltip").focus({ preventScroll: true });
-  }
-});
-document.addEventListener("pointerdown", (event) => {
-  if (!$("hover-tooltip").contains(event.target) && !hoverTooltipAnchor?.contains(event.target)) closeHoverTooltip();
-});
-document.addEventListener("pointerup", (event) => {
-  const anchor = event.target.closest("[data-tip]");
-  if (event.pointerType === "touch" && anchor) {
-    if (anchor === hoverTooltipAnchor && hoverTooltipSource === "touch") closeHoverTooltip();
-    else showHoverTooltip(anchor, { source: "touch" });
-  }
-});
-window.addEventListener("resize", closeHoverTooltip);
-document.addEventListener(
-  "scroll",
-  (event) => {
-    const tooltip = $("hover-tooltip"), anchor = hoverTooltipAnchor;
-    if (!anchor || tooltip.contains(event.target)) return;
-    const bounds = anchor.getBoundingClientRect();
-    const hovered = hoverTooltipPoint && document.elementFromPoint(hoverTooltipPoint.x, hoverTooltipPoint.y);
-    if (
-      bounds.bottom <= 0 || bounds.top >= innerHeight || bounds.right <= 0 || bounds.left >= innerWidth ||
-      (!anchor.contains(document.activeElement) && !tooltip.contains(document.activeElement) && !anchor.contains(hovered) &&
-        !tooltip.contains(hovered))
-    )
-      closeHoverTooltip();
-    else positionHoverTooltip(anchor);
-  },
-  true
-);
-
 function positionAnchoredPopover(node, anchor, { align = "start", side = "bottom", gap = 6, maxHeight = "80dvh" } = {}) {
   node.style.maxHeight = "";
   const trigger = anchor.getBoundingClientRect();
@@ -482,6 +341,31 @@ function positionAnchoredPopover(node, anchor, { align = "start", side = "bottom
       : align === "end" ? trigger.right - node.offsetWidth : trigger.left;
   node.style.top = Math.max(margin, Math.min(top, innerHeight - node.offsetHeight - margin)) + "px";
   node.style.left = Math.max(margin, Math.min(left, viewportWidth - node.offsetWidth - margin)) + "px";
+}
+
+function segmentedControl(label, options, value, select, { fill = false } = {}) {
+  const mark = (button, current) => {
+    button.classList.toggle("active", current);
+    button.setAttribute("aria-pressed", String(current));
+  };
+  const group = el(
+    "div",
+    { class: fill ? "tabs fill" : "tabs", role: "group", "aria-label": label },
+    options.map((option) => {
+      const button = el("button", {
+        type: "button",
+        text: option.label,
+        onclick: () => {
+          if (button.classList.contains("active")) return;
+          for (const other of group.children) mark(other, other === button);
+          select(option.value);
+        }
+      });
+      mark(button, option.value === value);
+      return button;
+    })
+  );
+  return group;
 }
 
 function switchControl({ input }) {
@@ -552,7 +436,7 @@ function settingsEntryField(label, content) {
   );
 }
 
-function settingsCard(title, fields, onEdit, onDelete) {
+function settingsCard(title, fields, onEdit, onDelete, actions = []) {
   return el(
     "article",
     { class: "inset-card settings-entry", role: "listitem" },
@@ -563,6 +447,7 @@ function settingsCard(title, fields, onEdit, onDelete) {
       el(
         "div",
         { class: "row settings-entry-actions" },
+        ...actions,
         el("button", { class: "link", text: m("ui.edit"), onclick: onEdit }),
         el("button", { class: "link danger", text: m("ui.delete"), onclick: onDelete })
       )
@@ -595,4 +480,24 @@ function renderDataPending(target, sources, message = m("ui.loading"), className
     el("div", { class: className, text: missing.some((source) => source.error) ? m("ui.failed_to_load_data") : message })
   );
   return true;
+}
+
+const MODALITY_META = {
+  text: { icon: "type", label: m("ui.text") },
+  image: { icon: "image", label: m("ui.image") },
+  audio: { icon: "audio-lines", label: m("ui.audio") }
+};
+
+function modalityIcon(modality) {
+  const { icon, label } = MODALITY_META[modality];
+  return el("span", { class: "modality-icon muted", role: "img", "aria-label": label, "data-tip": label }, actionIcon(icon));
+}
+
+function modalityParts(parts) {
+  return el(
+    "span",
+    { class: "modality-pair" },
+    parts.filter(([, value]) => value != null)
+      .map(([modality, value]) => el("span", { class: "modality-part" }, modalityIcon(modality), value))
+  );
 }

@@ -1,9 +1,42 @@
+const PRICE_SOURCES = {
+  custom: { label: m("ui.custom"), tone: "ok" },
+  builtin: { label: m("ui.built_in"), tone: "plain" },
+  reference: { label: m("ui.reference"), tone: "info" },
+  none: { label: m("ui.unpriced"), tone: "warn" }
+};
+
+const PRICE_FILTERS = {
+  lab: {
+    id: "price-lab",
+    label: m("ui.model_lab"),
+    icon: "flask-conical",
+    searchable: true,
+    options: () =>
+      [...Map.groupBy(priceRows(), (row) => row.lab?.id || EMPTY_FIELD)]
+        .map(([value, rows]) => ({ value, label: rows[0].lab?.name || m("ui.other"), detail: int(rows.length) }))
+        .sort((a, b) => (a.value === EMPTY_FIELD) - (b.value === EMPTY_FIELD) || a.label.localeCompare(b.label)),
+    describe: (value) => (value === EMPTY_FIELD ? m("ui.other") : value)
+  },
+  source: {
+    id: "price-source",
+    label: m("ui.source"),
+    icon: "tag",
+    options: () =>
+      Object.entries(PRICE_SOURCES).map(([value, { label }]) => ({
+        value,
+        label,
+        detail: int(priceRows().filter((row) => row.source === value).length)
+      }))
+  },
+  search: searchFilter("price-search")
+};
+
 const priceSelection = createTableSelection({
   id: (price) => price.custom_price_model_id || price.model_id,
   label: (price) => price.model_id,
   eligible: (price) => price.source === "custom",
   disabledTip: m("ui.batch_custom_prices_only"),
-  context: () => $("price-filter").value.trim().toLowerCase(),
+  context: () => filterSnapshot(false, Object.values(PRICE_FILTERS)),
   render: renderPriceTable,
   actions: (prices) => [priceSelection.action(m("ui.delete_custom_prices"), prices, deleteSelectedPrices, true)]
 });
@@ -17,17 +50,11 @@ function deleteSelectedPrices(prices) {
 }
 
 function priceSourceTag(source) {
-  switch (source) {
-    case "custom":
-      return el("span", { class: "tag ok", text: m("ui.custom") });
-    case "builtin":
-      return el("span", { class: "tag plain", text: m("ui.built_in") });
-    case "reference":
-      return el("span", { class: "tag info", text: m("ui.reference") });
-    default:
-      return el("span", { class: "tag warn", text: m("ui.unpriced") });
-  }
+  const { label, tone } = PRICE_SOURCES[source];
+  return el("span", { class: "tag " + tone, text: label });
 }
+
+function priceRows() { return resources.admin.catalog.value?.prices || []; }
 
 const PRICE_FIELDS = [
   ["input_per_1m", "ui.input"],
@@ -36,9 +63,28 @@ const PRICE_FIELDS = [
   ["cache_write_per_1m", "ui.cache_write"]
 ];
 
-function priceValue(value, currency) {
-  return value === null || value === undefined ? el("span", { class: "muted", text: "—" }) : money(value, currency);
-}
+const MODALITY_PRICE_GROUPS = [
+  {
+    toggle: "price-images",
+    container: "price-image-fields",
+    rateFields: IMAGE_RATE_FIELDS,
+    fields: [
+      ["image_input_per_1m", "price-image-in"],
+      ["image_cache_read_per_1m", "price-image-cr"],
+      ["image_output_per_1m", "price-image-out"]
+    ]
+  },
+  {
+    toggle: "price-audio",
+    container: "price-audio-fields",
+    rateFields: AUDIO_RATE_FIELDS,
+    fields: [
+      ["audio_input_per_1m", "price-audio-in"],
+      ["audio_cache_read_per_1m", "price-audio-cr"],
+      ["audio_output_per_1m", "price-audio-out"]
+    ]
+  }
+];
 
 function longContextPrices(row) {
   const tier = row.long_context;
@@ -66,8 +112,8 @@ function longContextPrices(row) {
             "tr",
             {},
             el("td", { text: m(label) }),
-            el("td", { class: "num" }, priceValue(row[field], row.currency)),
-            el("td", { class: "num" }, priceValue(tier[field], row.currency))
+            el("td", { class: "num" }, priceRateValue(row, field)),
+            el("td", { class: "num" }, priceRateValue(row, field, tier[field]))
           )
         )
       )
@@ -80,15 +126,21 @@ function longContextPrices(row) {
     " ",
     PRICE_FIELDS.flatMap(([field], index) => [
       index > 0 && el("span", { class: "muted", text: DISPLAY_SLASH }),
-      priceValue(tier[field], row.currency)
+      priceRateValue(row, field, tier[field])
     ])
   );
 }
 
 function renderPriceTable() {
+  renderFilterBar($("price-filters"), false, Object.values(PRICE_FILTERS), renderPriceTable);
   if (renderDataPending($("prices-body"), [resources.admin.catalog], m("ui.loading_model_prices"))) return;
-  const filter = $("price-filter").value.trim().toLowerCase();
-  const rows = resources.admin.catalog.value.prices.filter((row) => !filter || row.model_id.toLowerCase().includes(filter))
+  const lab = filterValue(false, PRICE_FILTERS.lab);
+  const source = filterValue(false, PRICE_FILTERS.source);
+  const term = filterValue(false, PRICE_FILTERS.search).trim().toLowerCase();
+  const rows = priceRows().filter(
+    (row) =>
+      (!lab || (row.lab?.id || EMPTY_FIELD) === lab) && (!source || row.source === source) && row.model_id.toLowerCase().includes(term)
+  )
     .sort((a, b) => compareModelId(a.model_id, b.model_id));
   const renderRow = (row) => {
     const priced = row.source !== "none";
@@ -105,7 +157,7 @@ function renderPriceTable() {
           : null
       ),
       el("td", {}, priced ? row.currency : priceValue(null)),
-      PRICE_FIELDS.map(([field]) => el("td", { class: "num" }, priceValue(priced ? row[field] : null, row.currency))),
+      PRICE_FIELDS.map(([field]) => el("td", { class: "num" }, priced ? priceRateValue(row, field) : priceValue(null))),
       el("td", {}, row.long_context ? longContextPrices(row) : priceValue(null)),
       el("td", {}, priceSourceTag(row.source)),
       el(
@@ -150,8 +202,7 @@ let priceReferenceRequest = 0;
 
 function priceNumber(id, emptyValue = 0) {
   const input = $(id);
-  // Check badInput before treating an empty value as an omitted field.
-  // Browsers can expose an invalid numeric entry as an empty string.
+  // Browsers can report an invalid number as an empty value, so check badInput first.
   if (!input.reportValidity()) throw new UIError(m("ui.check_the_values_in_model_pricing"));
   if (input.value.trim() === "") return emptyValue;
   const value = input.valueAsNumber;
@@ -169,6 +220,11 @@ function fillPriceFields(row) {
   $("price-out").value = row.output_per_1m ?? 0;
   $("price-cr").value = row.cache_read_per_1m ?? "";
   $("price-cw").value = row.cache_write_per_1m ?? "";
+  for (const group of MODALITY_PRICE_GROUPS) {
+    $(group.toggle).checked = pricesModalitySeparately(row, group.rateFields);
+    for (const [field, id] of group.fields) $(id).value = row[field] ?? "";
+    syncPriceModalityFields(group);
+  }
   const tier = row.long_context;
   $("price-tiered").checked = !!tier;
   $("price-tier-threshold").value = tier?.threshold_input_tokens ?? 272000;
@@ -182,12 +238,16 @@ function fillPriceFields(row) {
 function referencePriceText(row) {
   const usd = (value) => money(value, "USD");
   const prices = [m("ui.input_value", { v0: usd(row.input_per_1m) }), m("ui.output_value", { v0: usd(row.output_per_1m) })];
-  if (row.cache_read_per_1m !== null && row.cache_read_per_1m !== undefined) {
-    prices.push(m("ui.cache_read_value", { v0: usd(row.cache_read_per_1m) }));
-  }
-  if (row.cache_write_per_1m !== null && row.cache_write_per_1m !== undefined) {
-    prices.push(m("ui.cache_write_value", { v0: usd(row.cache_write_per_1m) }));
-  }
+  for (const [field, key] of [
+    ["cache_read_per_1m", "ui.cache_read_value"],
+    ["cache_write_per_1m", "ui.cache_write_value"],
+    ["image_input_per_1m", "ui.image_input_value"],
+    ["image_cache_read_per_1m", "ui.image_cache_read_value"],
+    ["image_output_per_1m", "ui.image_output_value"],
+    ["audio_input_per_1m", "ui.audio_input_value"],
+    ["audio_cache_read_per_1m", "ui.audio_cache_read_value"],
+    ["audio_output_per_1m", "ui.audio_output_value"]
+  ]) { if (row[field] != null) prices.push(m(key, { v0: usd(row[field]) })); }
   if (row.long_context) {
     prices.push(
       m("ui.value_tier_input_valuevalueoutput_value", {
@@ -200,6 +260,8 @@ function referencePriceText(row) {
   }
   return prices.join(DISPLAY_SEPARATOR);
 }
+
+function syncPriceModalityFields(group) { $(group.container).classList.toggle("hidden", !$(group.toggle).checked); }
 
 function syncPriceTierFields() { $("price-tier-fields").classList.toggle("hidden", !$("price-tiered").checked); }
 
@@ -269,7 +331,6 @@ function editPrice(row) {
 }
 
 $("price-currency").replaceChildren(...currencyOptions());
-$("price-filter").addEventListener("input", renderPriceTable);
 $("price-reference-search").addEventListener("input", () => {
   priceReferenceRequest++;
   $("price-reference-results").replaceChildren();
@@ -279,6 +340,7 @@ $("price-reference-search").addEventListener("input", () => {
     searchPriceReferences();
   }, 180);
 });
+for (const group of MODALITY_PRICE_GROUPS) $(group.toggle).addEventListener("change", () => syncPriceModalityFields(group));
 $("price-tiered").addEventListener("change", syncPriceTierFields);
 $("price-dialog").addEventListener("close", () => {
   clearTimeout(priceReferenceTimer);
@@ -307,6 +369,9 @@ $("price-save").onclick = () =>
       cache_read_per_1m: priceNumber("price-cr", null),
       cache_write_per_1m: priceNumber("price-cw", null)
     };
+    for (const group of MODALITY_PRICE_GROUPS) {
+      for (const [field, id] of group.fields) price[field] = $(group.toggle).checked ? priceNumber(id, null) : null;
+    }
     if ($("price-tiered").checked) {
       const threshold = priceNumber("price-tier-threshold");
       if (!Number.isSafeInteger(threshold) || threshold <= 0)
@@ -328,6 +393,6 @@ $("price-reference-refresh").onclick = () =>
     button.disabled = true;
     try {
       const result = await mutateAdmin("POST", "/prices/reference/refresh", null, { timeoutMS: 45000 });
-      notify(result.changed ? m("ui.reference_prices_updated") : m("ui.reference_prices_are_up_to_date"));
+      if (result.changed) notify(m("ui.reference_prices_updated")); else notify(m("ui.reference_prices_are_up_to_date"), "info");
     } finally { button.disabled = false; }
   });

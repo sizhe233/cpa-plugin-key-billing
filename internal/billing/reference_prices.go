@@ -16,12 +16,17 @@ const referencePriceOperationTimeout = 40 * time.Second
 
 type referencePriceStorageError struct{ error }
 
-// ReferencePrice preserves one provider/model entry from models.dev. Nil rates
-// mean its cost is absent or cannot be represented by the supported token rates.
+type ModelLab struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Nil rates mean the cost is absent or not representable by the supported token rates.
 type ReferencePrice struct {
-	ProviderID  string `json:"provider_id"`
-	ModelID     string `json:"model_id"`
-	IsCanonical bool   `json:"is_canonical"`
+	ProviderID  string   `json:"provider_id"`
+	ModelID     string   `json:"model_id"`
+	IsCanonical bool     `json:"is_canonical"`
+	Lab         ModelLab `json:"lab,omitzero"`
 	*PriceRates
 }
 
@@ -53,7 +58,7 @@ type ReferencePriceRepository interface {
 	LoadReferencePriceMetadata(context.Context) (ReferencePriceMetadata, error)
 	SaveReferencePrices(context.Context, ReferencePriceMetadata, []ReferencePrice) error
 	ReferencePriceCandidates(context.Context, []string) ([]ReferencePrice, error)
-	SearchReferencePrices(context.Context, string, int) ([]ReferencePrice, error)
+	SearchReferencePrices(context.Context, string, int, bool) ([]ReferencePrice, error)
 	Close() error
 }
 
@@ -69,8 +74,7 @@ type referencePriceCacheEntry struct {
 	found bool
 }
 
-// Each Store owns a repository and bounded match entries. storageMu protects SQL reads,
-// publication and Close, never network/parse work. mu protects small memory state.
+// storageMu guards SQL reads, publication and Close, never network or parse work; mu guards memory state.
 type referencePriceManager struct {
 	download         func(context.Context) ([]byte, error)
 	log              func(PluginLogLevel, string, ...any)
@@ -133,8 +137,8 @@ func (s *Store) ReferencePriceMetadata() ReferencePriceMetadata {
 	return metadata
 }
 
-// Keys run upstream, requested, then their -high/-low effort-tier bases, which
-// share per-token rates. Use a later key only when earlier keys have no entries.
+// Keys run upstream, requested, then their bases without an -xhigh, -high, -low or -tiered
+// suffix, which share per-token rates. Use a later key only when earlier keys have no entries.
 func referencePriceKeys(upstream, requested string) []string {
 	keys := make([]string, 0, 4)
 	for index, model := range []string{upstream, requested} {
@@ -148,7 +152,7 @@ func referencePriceKeys(upstream, requested string) []string {
 		}
 	}
 	for _, key := range slices.Clone(keys) {
-		for _, suffix := range []string{"-high", "-low"} {
+		for _, suffix := range []string{"-xhigh", "-high", "-low", "-tiered"} {
 			if base, found := strings.CutSuffix(key, suffix); found && base != "" && !slices.Contains(keys, base) {
 				keys = append(keys, base)
 			}
@@ -157,15 +161,20 @@ func referencePriceKeys(upstream, requested string) []string {
 	return keys
 }
 
-func matchReferencePriceKeys(prices []ReferencePrice, keys []string) (ReferencePrice, bool) {
+// referenceEntries returns the entries under the first key that has any.
+func referenceEntries(prices []ReferencePrice, keys []string) []ReferencePrice {
 	for _, key := range keys {
+		var entries []ReferencePrice
 		for _, price := range prices {
 			if ReferenceModelKey(price.ModelID) == key {
-				return matchReferencePriceKey(key, prices)
+				entries = append(entries, price)
 			}
 		}
+		if len(entries) > 0 {
+			return entries
+		}
 	}
-	return ReferencePrice{}, false
+	return nil
 }
 
 func (references *referencePriceManager) lookup(ctx context.Context, upstream, model string) (referencePriceMatch, error) {
@@ -203,7 +212,7 @@ func (references *referencePriceManager) lookup(ctx context.Context, upstream, m
 	if err != nil {
 		return referencePriceMatch{}, err
 	}
-	price, found := matchReferencePriceKeys(prices, keys)
+	price, found := matchReferenceEntries(referenceEntries(prices, keys))
 	references.mu.Lock()
 	defer references.mu.Unlock()
 	if element := references.entries[key]; element != nil {
@@ -224,15 +233,14 @@ func (references *referencePriceManager) lookup(ctx context.Context, upstream, m
 }
 
 func referencePricesNeedRefresh(metadata ReferencePriceMetadata, found bool, now time.Time) bool {
-	if !metadata.Usable || metadata.FetchedAt.IsZero() {
+	if !metadata.Usable || metadata.FetchedAt.IsZero() || metadata.ContentHash == "" {
 		return true
 	}
 	age := now.Sub(metadata.FetchedAt)
 	return age > 24*time.Hour || (!found && age > time.Hour)
 }
 
-// refresh executes in the caller, or joins the current caller's operation. An
-// observed refreshSequence prevents waiters from issuing a second download after it.
+// refresh runs in the caller or joins its operation; an observed refreshSequence stops a second download.
 func (references *referencePriceManager) refresh(ctx context.Context, now func() time.Time, force bool, observed uint64, found bool) (ReferencePriceMetadata, error) {
 	if references == nil {
 		return ReferencePriceMetadata{}, fmt.Errorf("The reference price database is not ready")
@@ -381,24 +389,52 @@ func (s *Store) RefreshReferencePrices() (ReferencePriceRefreshResult, error) {
 }
 
 func (s *Store) SearchReferencePrices(query string, limit int) ([]ReferencePrice, error) {
-	references := s.referencePrices.Load()
+	var references *referencePriceManager
+	var allowAudio bool
+	s.read(func(*State) {
+		references = s.referencePrices.Load()
+		allowAudio = s.cfg.AllowAudioReferencePrices()
+	})
 	if references == nil {
 		return []ReferencePrice{}, nil
 	}
+	limit = min(max(limit, 1), 50)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	results, err := references.search(ctx, query, limit, allowAudio)
+	if err != nil {
+		return nil, err
+	}
+	var switched bool
+	var currentAllowAudio bool
+	s.read(func(*State) {
+		switched = s.referencePrices.Load() != references
+		currentAllowAudio = s.cfg.AllowAudioReferencePrices()
+	})
+	if switched {
+		return nil, fmt.Errorf("The reference price database changed")
+	}
+	if allowAudio && !currentAllowAudio {
+		results = slices.DeleteFunc(results, func(price ReferencePrice) bool {
+			return !referencePriceRatesAllowed(price.PriceRates, false)
+		})
+	}
+	return results, nil
+}
+
+func (references *referencePriceManager) search(ctx context.Context, query string, limit int, allowAudio bool) ([]ReferencePrice, error) {
 	references.storageMu.RLock()
 	defer references.storageMu.RUnlock()
 	if references.closed {
 		return nil, fmt.Errorf("The reference price database changed")
 	}
-	return references.repository.SearchReferencePrices(ctx, query, min(max(limit, 1), 50))
+	return references.repository.SearchReferencePrices(ctx, query, limit, allowAudio)
 }
 
-// lookupModels reads one reference-price version for display without changing the
-// request cache. Batches keep SQLite parameters bounded even for large model lists.
-func (references *referencePriceManager) lookupModels(ctx context.Context, models []string) (map[string]ReferencePrice, error) {
-	matched := make(map[string]ReferencePrice)
+// lookupModels returns each model's reference entries without changing the request cache;
+// batches keep SQLite parameters bounded.
+func (references *referencePriceManager) lookupModels(ctx context.Context, models []string) (map[string][]ReferencePrice, error) {
+	matched := make(map[string][]ReferencePrice)
 	if references == nil || len(models) == 0 {
 		return matched, nil
 	}
@@ -428,27 +464,24 @@ func (references *referencePriceManager) lookupModels(ctx context.Context, model
 		if err != nil {
 			return nil, err
 		}
-		candidatesByKey := make(map[string][]ReferencePrice)
+		entriesByKey := make(map[string][]ReferencePrice)
 		for _, price := range prices {
 			key := ReferenceModelKey(price.ModelID)
-			candidatesByKey[key] = append(candidatesByKey[key], price)
+			entriesByKey[key] = append(entriesByKey[key], price)
 		}
 		for _, model := range batch {
-			modelKeys := referencePriceKeys(model, model)
-			var candidates []ReferencePrice
-			for _, key := range modelKeys {
-				candidates = append(candidates, candidatesByKey[key]...)
-			}
-			if price, found := matchReferencePriceKeys(candidates, modelKeys); found {
-				matched[model] = price
+			for _, key := range referencePriceKeys(model, model) {
+				if entries := entriesByKey[key]; len(entries) > 0 {
+					matched[model] = entries
+					break
+				}
 			}
 		}
 	}
 	return matched, nil
 }
 
-// ReferenceModelKey removes namespaces and normalizes case in models.dev IDs.
-// Request options are removed with ModelWithoutThinkingSuffix before lookup.
+// Strip request options with ModelWithoutThinkingSuffix before lookup.
 func ReferenceModelKey(modelID string) string {
 	key := NormalizeModelID(modelID)
 	if i := strings.LastIndex(key, "/"); i >= 0 {
@@ -457,28 +490,29 @@ func ReferenceModelKey(modelID string) string {
 	return key
 }
 
-// MatchReferencePrice prefers the canonical models.dev source. Without one,
-// all matching providers must agree on supported rates. An absent rate or a
-// conflict leaves the model unpriced.
-func MatchReferencePrice(modelID string, candidates []ReferencePrice) (ReferencePrice, bool) {
-	return matchReferencePriceKeys(candidates, referencePriceKeys(modelID, modelID))
+func referencePriceRatesAllowed(rates *PriceRates, allowAudio bool) bool {
+	if rates == nil {
+		return false
+	}
+	return allowAudio || (rates.AudioInputPer1M == nil && rates.AudioCacheReadPer1M == nil && rates.AudioOutputPer1M == nil)
 }
 
-func matchReferencePriceKey(key string, candidates []ReferencePrice) (ReferencePrice, bool) {
-	if key == "" {
+func MatchReferencePrice(modelID string, candidates []ReferencePrice) (ReferencePrice, bool) {
+	price, found := matchReferenceEntries(referenceEntries(candidates, referencePriceKeys(modelID, modelID)))
+	if !found || !referencePriceRatesAllowed(price.PriceRates, false) {
 		return ReferencePrice{}, false
 	}
-	canonical := false
-	for _, price := range candidates {
-		if price.IsCanonical && ReferenceModelKey(price.ModelID) == key {
-			canonical = true
-			break
-		}
-	}
+	return price, true
+}
+
+// matchReferenceEntries prefers the canonical source; otherwise all providers must agree, and an absent
+// or conflicting rate leaves the model unpriced.
+func matchReferenceEntries(entries []ReferencePrice) (ReferencePrice, bool) {
+	canonical := slices.ContainsFunc(entries, func(price ReferencePrice) bool { return price.IsCanonical })
 	var matched ReferencePrice
 	found := false
-	for _, price := range candidates {
-		if ReferenceModelKey(price.ModelID) != key || (canonical && !price.IsCanonical) {
+	for _, price := range entries {
+		if canonical && !price.IsCanonical {
 			continue
 		}
 		if price.PriceRates == nil {
@@ -493,4 +527,19 @@ func matchReferencePriceKey(key string, candidates []ReferencePrice) (ReferenceP
 		}
 	}
 	return matched, found
+}
+
+// referenceLab is the lab every entry that names one agrees on.
+func referenceLab(entries []ReferencePrice) ModelLab {
+	var lab ModelLab
+	for _, price := range entries {
+		if price.Lab.ID == "" {
+			continue
+		}
+		if lab.ID != "" && lab.ID != price.Lab.ID {
+			return ModelLab{}
+		}
+		lab = price.Lab
+	}
+	return lab
 }

@@ -1,9 +1,11 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"regexp"
 	"testing"
 )
 
@@ -19,7 +21,20 @@ func TestAPIKeyResourceCannotReachAuthFiles(t *testing.T) {
 		hostCalls++
 		return json.RawMessage(`{"files":[]}`), nil
 	})
-	for _, suffix := range []string{routeAuthFiles, routeAuthQuota, routeAuthQuotaReset, routeAuthFileHistory, routeAIProviders, routeUsageModels} {
+	for _, suffix := range []string{
+		routeAuthFiles,
+		routeAuthQuota,
+		routeAuthQuotaReset,
+		routeAuthFileHistory,
+		routeAIProviders,
+		routeAIProviderBalance,
+		routeAIProviderNote,
+		routeCredentialsSync,
+		routeCredentialTest,
+		routeCredentialTestModel,
+		routePlansReset,
+		routeUsageModels,
+	} {
 		query := url.Values{"auth_index": {"codex-1"}}
 		if suffix == routeUsageModels {
 			query = url.Values{"credential_ref": {"ref-1"}}
@@ -105,6 +120,7 @@ func TestAPIKeyUsageModelsBlocksOnlyCredentialBreakdowns(t *testing.T) {
 		blocked bool
 	}{
 		{url.Values{"dimension": {"models"}, "value": {"gpt-5.5"}}, false},
+		{url.Values{"dimension": {"credentials"}, "value": {"x"}}, false},
 		{url.Values{"dimension": {"sources"}, "value": {"x"}}, false},
 		{url.Values{"auth_index": {"codex-1"}}, true},
 		{url.Values{"credential_ref": {"ref-1"}}, true},
@@ -112,6 +128,19 @@ func TestAPIKeyUsageModelsBlocksOnlyCredentialBreakdowns(t *testing.T) {
 	} {
 		if got := apiKeyBlockedResource(routeUsageModels, tc.query); got != tc.blocked {
 			t.Fatalf("apiKeyBlockedResource(%v) = %t, want %t", tc.query, got, tc.blocked)
+		}
+	}
+}
+
+func TestAccountRoleTabsHideCredentialViews(t *testing.T) {
+	re := regexp.MustCompile(`(?s)const ROLE_TABS = \{.*?account:\s*\[([^\]]+)\]`)
+	match := re.FindSubmatch(uiHTML)
+	if len(match) < 2 {
+		t.Fatal("ROLE_TABS.account definition not found in embedded UI")
+	}
+	for _, forbidden := range []string{"auth-files", "ai-providers"} {
+		if bytes.Contains(match[1], []byte(forbidden)) {
+			t.Fatalf("ROLE_TABS.account must not expose %q: %s", forbidden, match[1])
 		}
 	}
 }

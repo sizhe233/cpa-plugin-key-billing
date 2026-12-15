@@ -26,13 +26,18 @@ func TestResolveCustomPrice(t *testing.T) {
 }
 
 func TestResolveBuiltinPrice(t *testing.T) {
-	price := ResolveBuiltinPrice("gpt-image-1.5")
-	if price.Source != PriceSourceBuiltin || price.InputPer1M != 5 || price.OutputPer1M != 32 || price.CacheReadPer1M != 1.25 {
-		t.Fatalf("gpt-image-1.5 builtin price = %+v", price)
-	}
-	price = ResolveBuiltinPrice("vendor/gpt-image-2.5")
-	if price.Source != PriceSourceBuiltin || price.InputPer1M != 5 || price.OutputPer1M != 30 || price.CacheReadPer1M != 1.25 {
-		t.Fatalf("gpt-image-2.5 builtin price = %+v", price)
+	var price Price
+	for _, model := range []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "vendor/gpt-image-2.5"} {
+		price = ResolveBuiltinPrice(model)
+		output, imageOutput := 30., 30.
+		if model == "gpt-image-1.5" {
+			output, imageOutput = 10, 32
+		}
+		if price.Source != PriceSourceBuiltin || price.InputPer1M != 5 || price.OutputPer1M != output || price.CacheReadPer1M != 1.25 ||
+			price.ImageInputPer1M == nil || *price.ImageInputPer1M != 8 || price.ImageCacheReadPer1M == nil || *price.ImageCacheReadPer1M != 2 ||
+			price.ImageOutputPer1M == nil || *price.ImageOutputPer1M != imageOutput {
+			t.Fatalf("%s builtin price = %+v", model, price)
+		}
 	}
 	for _, model := range []string{"deepseek-flash", "vendor/nested/deepseek-flash"} {
 		price = ResolveBuiltinPrice(model)
@@ -64,6 +69,45 @@ func TestCustomPriceOverridesBuiltinPrice(t *testing.T) {
 	price, model, err := store.ResolveModelPrice("gpt-image-1.5", "", false)
 	if err != nil || model != "gpt-image-1.5" || price.Source != PriceSourceCustom || price.InputPer1M != 7 || price.OutputPer1M != 8 {
 		t.Fatalf("custom price did not override builtin: price=%+v model=%q err=%v", price, model, err)
+	}
+}
+
+func TestCustomAudioPriceUnaffectedByReferenceSwitch(t *testing.T) {
+	store := NewStore(nil, nil)
+	if store.Config().AllowAudioReferencePrices() {
+		t.Fatalf("expected audio reference prices disabled by default: %+v", store.Config())
+	}
+	for _, cp := range []CustomPrice{
+		{ModelID: "house/audio-model", PriceRates: PriceRates{
+			InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: float64Ptr(0.25),
+			AudioInputPer1M: float64Ptr(3), AudioCacheReadPer1M: float64Ptr(0.5), AudioOutputPer1M: float64Ptr(10),
+		}},
+		{ModelID: "house/audio-zero", PriceRates: PriceRates{
+			InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: float64Ptr(0.25), AudioInputPer1M: float64Ptr(0),
+		}},
+	} {
+		if _, err := store.UpsertPrice(cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, model, err := store.ResolveModelPrice("house/audio-model", "", false)
+	if err != nil || model != "house/audio-model" || p.Source != PriceSourceCustom ||
+		p.AudioInputPer1M == nil || *p.AudioInputPer1M != 3 ||
+		p.AudioCacheReadPer1M == nil || *p.AudioCacheReadPer1M != 0.5 ||
+		p.AudioOutputPer1M == nil || *p.AudioOutputPer1M != 10 {
+		t.Fatalf("custom audio price = %+v, model=%q, err=%v", p, model, err)
+	}
+	zp, _, err := store.ResolveModelPrice("house/audio-zero", "", false)
+	if err != nil || zp.Source != PriceSourceCustom || zp.CacheReadPer1M != 0.25 ||
+		zp.AudioInputPer1M == nil || *zp.AudioInputPer1M != 0 ||
+		zp.AudioCacheReadPer1M != nil || zp.AudioOutputPer1M != nil {
+		t.Fatalf("custom zero audio price = %+v, err=%v", zp, err)
+	}
+	rows, err := store.ModelPriceRows([]string{"house/audio-model", "house/audio-zero"}, false)
+	if err != nil || len(rows) != 2 ||
+		rows[0].Source != PriceSourceCustom || rows[0].AudioInputPer1M == nil || *rows[0].AudioInputPer1M != 3 ||
+		rows[1].Source != PriceSourceCustom || rows[1].AudioInputPer1M == nil || *rows[1].AudioInputPer1M != 0 {
+		t.Fatalf("custom audio rows = %+v, err=%v", rows, err)
 	}
 }
 

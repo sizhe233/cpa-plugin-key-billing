@@ -30,7 +30,7 @@ function loadCharts() {
 
 function renderLoadedCharts() {
   const account = currentRole === "account";
-  if (currentRole && activeTab(account) === "analysis" && analysisQueries[currentRole].value) renderAnalysis(account);
+  if (currentRole && currentTab === "analysis" && analysisQueries[currentRole].value) renderAnalysis(account);
 }
 
 function loadAnalysis(account, reload) {
@@ -41,7 +41,7 @@ function loadAnalysis(account, reload) {
 
 function analysisRequest(account) {
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const filters = apiKeyFilter(account);
+  const filters = apiKeyQuery(account);
   const usage = { ...selectedRange(account), ...filters };
   return {
     params: new URLSearchParams({ ...usage, timezone }),
@@ -75,8 +75,6 @@ function speedModelRows(analysis) {
   return analysis.usage_distribution.models.filter((row) => row.key).sort((a, b) => b.requests - a.requests || a.key.localeCompare(b.key));
 }
 
-// An explicit choice applies while the model has requests in the selected
-// range; otherwise the most requested model is shown.
 function selectedSpeedModel(account) {
   const role = account ? "account" : "admin";
   const analysis = analysisQueries[role].value;
@@ -84,7 +82,6 @@ function selectedSpeedModel(account) {
   return (rows.find((row) => row.key === speedModels[role]) || rows[0])?.key || "";
 }
 
-// Speed belongs to the loaded analysis and the model selected from it.
 function speedKey(role, model) { return JSON.stringify([analysisQueries[role].key, model]); }
 
 function readSpeed(account, reload) {
@@ -125,7 +122,7 @@ function destroyAnalysisCharts(account) {
   const role = account ? "account" : "admin";
   for (const kind of ["trend", "distribution", "speed"]) analysisCharts[role][kind]?.destroy();
   analysisCharts[role] = emptyAnalysisCharts();
-  $(account ? "account-analysis-body" : "analysis-body").replaceChildren();
+  $("analysis-body").replaceChildren();
 }
 
 function analysisLegendItem(color, label) {
@@ -143,8 +140,7 @@ function analysisChartPanel(className, id, label) {
   return el("div", { class: className }, el("canvas", { id, role: "img", "aria-label": label }), el("div", { class: "empty hidden" }));
 }
 
-// The canvas and Chart instance belong to the page, not to a response.
-// Replacing options also replaces tooltip callbacks with the current data.
+// Replacing options also refreshes the data the tooltip callbacks read.
 function updateAnalysisChart(account, kind, canvas, config, { empty = "", animate = false } = {}) {
   config = window.billingI18n.chartValue(config);
   const charts = analysisCharts[account ? "account" : "admin"];
@@ -205,12 +201,13 @@ function timeAxis(axis, width) {
 
 function isDailyTrend(points) { return points.length > 1 && new Date(points[1].time) - new Date(points[0].time) > 12 * 3600000; }
 
-function trendLabels(points) {
+function trendLabels(times, daily) {
+  const date = { month: "numeric", day: "numeric" };
   const format = new Intl.DateTimeFormat(
     locale(),
-    isDailyTrend(points) ? { month: "numeric", day: "numeric" } : { hour: "2-digit", minute: "2-digit", hour12: false }
+    daily ? date : { ...(times.length > 24 ? date : {}), hour: "2-digit", minute: "2-digit", hour12: false }
   );
-  return points.map((point) => format.format(new Date(point.time)));
+  return times.map((time) => format.format(new Date(time)));
 }
 
 function compactDistribution(rows, metric) {
@@ -236,10 +233,10 @@ function compactDistribution(rows, metric) {
   return visible;
 }
 
-function namesIdentity(dimension, row) { return ["api_keys", "sources"].includes(dimension) && !!row?.key; }
+function namesIdentity(dimension, row) { return ["api_keys", "credentials"].includes(dimension) && !!row?.key; }
 
 function renderUsageDistributionChart(account, rows, dimension, dimensionLabel, metric, colors, animate) {
-  const canvas = $(account ? "account-usage-chart" : "usage-chart");
+  const canvas = $("usage-chart");
   canvas.setAttribute("aria-label", m("ui.value_value_doughnut_chart", { v0: dimensionLabel, v1: DISTRIBUTION_METRICS[metric].option }));
   const empty = rows.some((row) => row.percent > 0)
     ? ""
@@ -299,153 +296,12 @@ function renderUsageDistributionChart(account, rows, dimension, dimensionLabel, 
   );
 }
 
-function renderUsageTrendChart(account, trends, chargedIn, colors) {
-  const canvas = $(account ? "account-usage-trend-chart" : "usage-trend-chart");
-  const points = trends.total_tokens;
-  if (!points.length) {
-    canvas.closest(".usage-trend-card").querySelector(".analysis-legend").replaceChildren();
-    updateAnalysisChart(account, "trend", canvas, null, { empty: m("ui.no_trend_data_in_this_time_range") });
-    return;
-  }
-  const values = (name) => trends[name].map((point) => Number(point.value || 0));
-  const totalTokens = values("total_tokens");
-  const cacheWriteTokens = values("cache_write_tokens");
-  const average = totalTokens.reduce((sum, value) => sum + value, 0) / totalTokens.length;
-  const axis = chartAxisColors();
-  const tokenDataset = (label, data, color) => ({
-    type: "bar",
-    label,
-    data,
-    yAxisID: "tokens",
-    stack: "tokens",
-    metric: "tokens",
-    backgroundColor: color,
-    borderColor: color,
-    borderWidth: 0,
-    borderRadius: 0,
-    maxBarThickness: 42,
-    categoryPercentage: 0.76,
-    barPercentage: 0.9
-  });
-  const datasets = [
-    tokenDataset(m("ui.input"), values("input_tokens"), colors[0]),
-    tokenDataset(m("ui.output"), values("output_tokens"), colors[2]),
-    tokenDataset(m("ui.cache_read"), values("cache_read_tokens"), colors[1])
-  ];
-  if (cacheWriteTokens.some((value) => value > 0)) { datasets.push(tokenDataset(m("ui.cache_write"), cacheWriteTokens, colors[4])); }
-  datasets.push({
-    type: "line",
-    label: m("ui.requests_4"),
-    data: values("requests"),
-    yAxisID: "requests",
-    metric: "requests",
-    borderColor: "#ff6048",
-    backgroundColor: "#ff6048",
-    borderWidth: 2.5,
-    borderDash: [7, 5],
-    pointRadius: 2,
-    pointHoverRadius: 5,
-    tension: 0.38
-  });
-  const costs = values("total_cost");
-  if (costs.length) {
-    datasets.push({
-      type: "line",
-      label: m("ui.total_cost"),
-      data: costs,
-      yAxisID: "cost",
-      metric: "cost",
-      borderColor: colors[5],
-      backgroundColor: colors[5],
-      borderWidth: 2.5,
-      pointRadius: 2,
-      pointHoverRadius: 5,
-      tension: 0.38
-    });
-  }
-  datasets.push({
-    type: "line",
-    label: m("ui.average_value", { v0: tokens(average) }),
-    data: totalTokens.map(() => average),
-    yAxisID: "tokens",
-    stack: "average",
-    metric: "average",
-    borderColor: axis.text,
-    borderWidth: 1.5,
-    borderDash: [5, 5],
-    pointRadius: 0,
-    pointHoverRadius: 0
-  });
-  const width = canvas.parentElement.clientWidth;
-  canvas.closest(".usage-trend-card").querySelector(".analysis-legend")
-    .replaceChildren(...datasets.map((dataset) => analysisLegendItem(dataset.borderColor, dataset.label)));
-  updateAnalysisChart(account, "trend", canvas, {
-    type: "bar",
-    data: { labels: trendLabels(points), datasets },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      animation: { duration: 300 },
-      onResize: (chart, size) => {
-        chart.options.scales.x.ticks.maxTicksLimit = timeTickLimit(size.width);
-        chart.options.scales.requests.display = !compactChart(size.width);
-        chart.options.scales.cost.display = !compactChart(size.width) && costs.length > 0;
-      },
-      interaction: { mode: "index", intersect: false },
-      plugins: {
-        legend: { display: false },
-        tooltip: chartTooltip({
-          usePointStyle: true,
-          boxWidth: 8,
-          boxHeight: 8,
-          boxPadding: 6,
-          filter: (context) => context.dataset.metric !== "average",
-          callbacks: {
-            labelPointStyle: () => ({ pointStyle: "circle", rotation: 0 }),
-            label: (context) => {
-              const value = Number(context.raw || 0);
-              if (context.dataset.metric === "requests") { return context.dataset.label + ": " + int(value); }
-              if (context.dataset.metric === "cost") { return context.dataset.label + ": " + usageMoney(value, chargedIn); }
-              return context.dataset.label + ": " + tokens(value);
-            },
-            footer: (items) => (items.length ? m("ui.total_tokens_value", { v0: tokens(totalTokens[items[0].dataIndex]) }) : "")
-          }
-        })
-      },
-      scales: {
-        x: { ...timeAxis(axis, width), stacked: true },
-        tokens: {
-          stacked: true,
-          beginAtZero: true,
-          grid: { color: axis.grid },
-          border: { color: axis.grid },
-          ticks: { color: axis.text, maxTicksLimit: 5, callback: (value) => tokens(value) }
-        },
-        requests: {
-          beginAtZero: true,
-          position: "right",
-          display: !compactChart(width),
-          grid: { drawOnChartArea: false },
-          ticks: { color: axis.text, precision: 0 }
-        },
-        cost: {
-          beginAtZero: true,
-          position: "right",
-          display: !compactChart(width) && costs.length > 0,
-          grid: { drawOnChartArea: false },
-          ticks: { color: axis.text, callback: (value) => usageMoney(value, chargedIn) }
-        }
-      }
-    }
-  });
-}
-
-function drawAnalysisTrend(canvas, points) {
+function drawAnalysisTrend(canvas, series) {
   const context = canvas.getContext("2d");
   const width = canvas.width;
   const height = canvas.height;
   context.clearRect(0, 0, width, height);
-  const values = points.map((point) => Number(point.value || 0));
+  const values = [...series];
   if (!values.length) return;
   if (values.length === 1) values.push(values[0]);
   const padding = 12;
@@ -496,7 +352,7 @@ function renderAnalysisSummary(summary, trends, daily) {
   const cost = summary.cost;
   const averageLabel = daily ? m("ui.daily_average") : m("ui.hourly_average");
   const average = (total) => (trends.requests.length ? Number(total || 0) / trends.requests.length : 0);
-  const peakCacheRate = Math.max(0, ...trends.cache_rate.map((point) => Number(point.value || 0)));
+  const peakCacheRate = Math.max(0, ...trends.cache_rate);
   const card = (title, value, statistic, rows, trend) =>
     el(
       "section",
@@ -561,30 +417,29 @@ function renderAnalysisSummary(summary, trends, daily) {
   );
 }
 
-// A row's breakdown selects the requests of the analysis that the row, or each row it groups, covers.
 function distributionUsageQuery(analysis, dimension, row) {
   if (!(row.requests > 0)) return null;
   const rows = row.grouped ? row.rows : [row];
-  return { ...analysis.usage_query, dimension, value: rows.map((item) => (dimension === "sources" ? item.filter : item.key)) };
+  return { ...analysis.usage_query, dimension, value: rows.map((item) => (dimension === "credentials" ? item.filter : item.key)) };
 }
 
 function renderAnalysisDistribution(account, { colors = analysisColors(), animate = false } = {}) {
   const role = account ? "account" : "admin";
   const analysis = analysisQueries[role].value;
-  const target = $(account ? "account-usage-distribution" : "usage-distribution");
-  const labels = { api_keys: "API Key", models: m("ui.model"), sources: m("ui.source") };
-  if (account || $("analysis-key").value) delete labels.api_keys;
+  const target = $("usage-distribution");
+  const labels = { api_keys: "API Key", models: m("ui.model"), credentials: m("ui.credential") };
+  if (account || filterValue(false, API_KEY_FILTER)) delete labels.api_keys;
   const dimension = labels[analysisDimensions[role]] ? analysisDimensions[role] : "models";
   const metric = analysisMetrics[role];
   const rows = compactDistribution(analysis.usage_distribution[dimension], metric);
   for (const row of rows) {
     if (row.grouped) continue;
     if (!row.key)
-      row.label = m(dimension === "models" ? "ui.unknown_model" : dimension === "sources" ? "ui.unknown_source" : "ui.unassigned");
-    else if (dimension === "sources") row.label = displayLabel(row.label || row.key);
+      row.label = m(dimension === "models" ? "ui.unknown_model" : dimension === "credentials" ? "ui.unknown_credential" : "ui.unassigned");
+    else if (dimension === "credentials") row.label = displayLabel(row.label || row.key);
   }
   const metricSelect = el(
-    "select",
+    "ui-select",
     {
       "aria-label": m("ui.usage_distribution_metric"),
       onchange: (event) => {
@@ -595,17 +450,15 @@ function renderAnalysisDistribution(account, { colors = analysisColors(), animat
     },
     Object.entries(DISTRIBUTION_METRICS).map(([key, item]) => el("option", { value: key, text: item.option, selected: key === metric }))
   );
-  const tabs = Object.entries(labels).map(([key, label]) =>
-    el("button", {
-      type: "button",
-      class: key === dimension ? "active" : "",
-      text: label,
-      onclick: () => {
-        analysisDimensions[role] = key;
-        saveViewPreference(role, "analysis-dimension", key);
-        if (key !== dimension) renderAnalysisDistribution(account, { animate: true });
-      }
-    })
+  const tabs = segmentedControl(
+    m("ui.distribution_dimension"),
+    Object.entries(labels).map(([value, label]) => ({ value, label })),
+    dimension,
+    (key) => {
+      analysisDimensions[role] = key;
+      saveViewPreference(role, "analysis-dimension", key);
+      renderAnalysisDistribution(account, { animate: true });
+    }
   );
   const list = rows.map((row, index) => {
     const breakdown = modelUsageTooltip(account, distributionUsageQuery(analysis, dimension, row));
@@ -620,7 +473,7 @@ function renderAnalysisDistribution(account, { colors = analysisColors(), animat
           : el("b", {}, namesIdentity(dimension, row) ? maskedLabelText(row.label) : row.label || row.key || m("ui.unknown_2")),
         el("b", { class: "mono" }, row.percent.toFixed(2) + "%")
       ),
-      el("div", { class: "usage-distribution-track" }, el("i", { style: "width:" + row.percent + "%" })),
+      el("div", { class: "bar" }, el("i", { class: "bar-fill", style: "width:" + row.percent + "%" })),
       el(
         "div",
         { class: "usage-distribution-metrics" },
@@ -630,15 +483,8 @@ function renderAnalysisDistribution(account, { colors = analysisColors(), animat
       )
     );
   });
-  target.querySelector(".analysis-card-header").replaceChildren(
-    el("h2", {}, m("ui.usage_distribution")),
-    el(
-      "div",
-      { class: "row analysis-card-controls" },
-      el("div", { class: "usage-distribution-tabs" }, tabs),
-      el("span", { class: "native-select" }, metricSelect)
-    )
-  );
+  target.querySelector(".analysis-heading")
+    .replaceChildren(el("h2", {}, m("ui.usage_distribution")), el("div", { class: "row analysis-controls" }, tabs, metricSelect));
   target.querySelector(".usage-distribution-list").replaceChildren(...list);
   target.querySelector(".usage-distribution-layout").classList.toggle("hidden", !rows.length);
   target.querySelector(".usage-distribution-empty").classList.toggle("hidden", !!rows.length);
@@ -648,7 +494,6 @@ function renderAnalysisDistribution(account, { colors = analysisColors(), animat
 
 function renderSpeedTrend(account, view) {
   const role = account ? "account" : "admin";
-  const prefix = account ? "account-" : "";
   const charts = analysisCharts[role];
   const analysis = analysisQueries[role].value;
   const query = speedQueries[role];
@@ -657,11 +502,12 @@ function renderSpeedTrend(account, view) {
   const current = !!model && query.key === speedKey(role, model);
   const state = { ...view, analysis, model, speed: current ? query.value : null, error: current && !query.value ? query.error : "" };
   if (sameRender(charts.speedRendered, state)) return;
-  const card = $(prefix + "speed-trend");
+  const card = $("speed-trend");
   const rows = speedModelRows(analysis);
   const select = el(
-    "select",
+    "ui-select",
     {
+      searchable: true,
       "aria-label": m("ui.speed_trend_model"),
       onchange: (event) => {
         speedModels[role] = event.target.value;
@@ -670,7 +516,7 @@ function renderSpeedTrend(account, view) {
     },
     rows.map((row) => el("option", { value: row.key, text: row.key + DISPLAY_SEPARATOR + int(row.requests), selected: row.key === model }))
   );
-  card.querySelector(".analysis-card-controls").replaceChildren(...(rows.length ? [el("span", { class: "native-select" }, select)] : []));
+  card.querySelector(".analysis-controls").replaceChildren(...(rows.length ? [select] : []));
   const speed = state.speed;
   const stats = speed?.summary;
   const colors = analysisColors();
@@ -689,7 +535,7 @@ function renderSpeedTrend(account, view) {
   if (!model) empty = m("ui.no_request_events_in_this_time_range");
   else if (!speed) empty = state.error ? m("ui.failed_to_load_speed_trend") : m("ui.loading");
   else if (!stats.samples) empty = m("ui.no_successful_requests_for_this_model");
-  renderSpeedChart(account, $(prefix + "speed-trend-chart"), speed, palette, empty);
+  renderSpeedChart(account, $("speed-trend-chart"), speed, palette, empty);
   charts.speedRendered = state;
 }
 
@@ -712,7 +558,6 @@ function renderSpeedChart(account, canvas, speed, palette, empty) {
   const surface = themeColor("--analysis-segment-border", "#f0eee8");
   const boxFill = "color-mix(in srgb, " + palette.box + " 22%, " + surface + ")";
   const range = (from, to) => points.map((point) => (point.samples ? [point[from], point[to]] : null));
-  // The median line draws over its box (P25–P75) and whiskers (P10–P90).
   const datasets = [
     {
       type: "line",
@@ -750,7 +595,7 @@ function renderSpeedChart(account, canvas, speed, palette, empty) {
   ];
   updateAnalysisChart(account, "speed", canvas, {
     type: "bar",
-    data: { labels: trendLabels(points), datasets },
+    data: { labels: trendLabels(points.map((point) => point.time), isDailyTrend(points)), datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
@@ -791,24 +636,24 @@ function renderAnalysisUsage(account, content, analysis, view) {
   const charts = analysisCharts[account ? "account" : "admin"];
   const state = { ...view, analysis, identities: account ? null : keyDirectory.value };
   if (sameRender(charts.usageRendered, state)) return;
-  const trends = analysis.trends;
+  const daily = new Date(analysis.usage_query.to) - new Date(analysis.usage_query.from) > 24 * 3600000;
+  const trends = usageTrendSeries(analysis.trends, daily);
   const colors = analysisColors();
-  content.querySelector(".analysis-summary-grid")
-    .replaceWith(renderAnalysisSummary(analysis.summary, trends, isDailyTrend(trends.total_tokens)));
+  content.querySelector(".analysis-summary-grid").replaceWith(renderAnalysisSummary(analysis.summary, trends, daily));
   for (const canvas of content.querySelectorAll("[data-analysis-trend]")) {
     drawAnalysisTrend(canvas, trends[canvas.dataset.analysisTrend]);
   }
-  renderUsageTrendChart(account, trends, analysis.summary.cost.charged_in, colors);
+  renderUsageTrendControls(account);
+  renderUsageTrendChart(account, colors);
   renderAnalysisDistribution(account, { colors });
   charts.usageRendered = state;
 }
 
 function renderAnalysis(account) {
-  const target = $(account ? "account-analysis-body" : "analysis-body");
+  const target = $("analysis-body");
   const load = account ? analysisQueries.account : analysisQueries.admin;
   let content = target.querySelector(".analysis-content");
   if (!content) {
-    const prefix = account ? "account-" : "";
     content = el(
       "div",
       { class: "analysis-content" },
@@ -816,33 +661,38 @@ function renderAnalysis(account) {
       el(
         "section",
         { class: "card usage-trend-card" },
-        el("div", { class: "row spread analysis-card-header" }, el("h2", {}, m("ui.usage_trend"))),
+        el(
+          "div",
+          { class: "row spread analysis-heading" },
+          el("h2", {}, m("ui.usage_trend")),
+          el("div", { class: "row analysis-controls" })
+        ),
         el("div", { class: "analysis-legend" }),
-        analysisChartPanel("analysis-trend-chart", prefix + "usage-trend-chart", m("ui.usage_trend_chart"))
+        analysisChartPanel("analysis-trend-chart", "usage-trend-chart", m("ui.usage_trend_chart"))
       ),
       el(
         "section",
-        { id: prefix + "usage-distribution", class: "card usage-distribution-card" },
-        el("div", { class: "row spread analysis-card-header" }),
+        { id: "usage-distribution", class: "card usage-distribution-card" },
+        el("div", { class: "row spread analysis-heading" }),
         el(
           "div",
           { class: "usage-distribution-layout" },
-          analysisChartPanel("usage-distribution-chart", prefix + "usage-chart", m("ui.usage_distribution_chart")),
+          analysisChartPanel("usage-distribution-chart", "usage-chart", m("ui.usage_distribution_chart")),
           el("div", { class: "usage-distribution-list" })
         ),
         el("div", { class: "empty usage-distribution-empty", text: m("ui.no_request_events_in_this_time_range") })
       ),
       el(
         "section",
-        { id: prefix + "speed-trend", class: "card" },
+        { id: "speed-trend", class: "card" },
         el(
           "div",
-          { class: "row spread analysis-card-header" },
+          { class: "row spread analysis-heading" },
           el("h2", {}, m("ui.speed_trend")),
-          el("div", { class: "row analysis-card-controls" })
+          el("div", { class: "row analysis-controls" })
         ),
         el("div", { class: "analysis-legend" }),
-        analysisChartPanel("analysis-trend-chart", prefix + "speed-trend-chart", m("ui.speed_trend_chart"))
+        analysisChartPanel("analysis-trend-chart", "speed-trend-chart", m("ui.speed_trend_chart"))
       )
     );
     target.replaceChildren(el("div", { class: "card empty analysis-state" }), content);

@@ -4,7 +4,6 @@ import (
 	"math"
 	"net/http"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,7 +14,6 @@ import (
 
 var codexQuotaGroup = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,120}$`)
 
-// usageQuotaReport is what an OAuth credential's response reported about its quota.
 func usageQuotaReport(record UsageRecord, fallback time.Time) *billing.QuotaReport {
 	if !strings.EqualFold(strings.TrimSpace(record.AuthType), "oauth") || strings.TrimSpace(record.AuthIndex) == "" {
 		return nil
@@ -27,9 +25,7 @@ func usageQuotaReport(record UsageRecord, fallback time.Time) *billing.QuotaRepo
 	return quotaHeaderReport(record.Provider, record.ResponseHeaders, at)
 }
 
-// quotaHeaderReport reads what response headers received at at say about a
-// credential's quota; nil means they say nothing. A window reported twice
-// keeps its later value.
+// A window reported twice keeps its later value.
 func quotaHeaderReport(provider string, input http.Header, at time.Time) *billing.QuotaReport {
 	headers := make(http.Header)
 	for key, values := range input {
@@ -50,11 +46,8 @@ func quotaHeaderReport(provider string, input http.Header, at time.Time) *billin
 			}
 		}
 		sort.Strings(groups)
-		// The ungrouped windows belong to the limit the response names: the main
-		// limit ("premium", or no name on older responses), a listed additional
-		// limit they copy, or another pool. Image requests report their pool's
-		// 24-hour window there, so the main limit keeps only its 5-hour and
-		// weekly windows.
+		// Ungrouped windows belong to the named limit. Image requests report their pool's 24-hour window there, so the
+		// main limit ("premium", or unnamed on older responses) keeps only its 5-hour and weekly windows.
 		if active := headers.Get("X-Codex-Active-Limit"); active == "" || quotaLimitAlias(active) == "premium" {
 			appendCodexWindows(&report, headers, "X-Codex-", codexMainLimit, at)
 		}
@@ -115,26 +108,15 @@ func addQuotaWindow(report *billing.QuotaReport, window billing.QuotaReportWindo
 	report.Windows = append(report.Windows, window)
 }
 
-// reportQuota presents a report made at at.
-func reportQuota(report billing.QuotaReport, at time.Time) authQuotaResponse {
-	result := authQuotaResponse{FetchedAt: at, Plan: codexPlanLabel(report.Plan), Quota: []quotaRow{}}
-	if report.CreditBalance != "" {
-		result.CreditBalance, result.CreditBalanceObservedAt = report.CreditBalance, at
+func reportedRow(provider string, window billing.QuotaReportWindow, at time.Time) quotaRow {
+	labelPrefix, meter := reportedLimit(provider, window.LimitKey)
+	value := quotaWindow{Seconds: window.Seconds, RemainingPercent: remainingPercent(100 - window.UsedPercent), Meter: meter}
+	if !window.ResetAt.IsZero() {
+		value.ResetAt = window.ResetAt.UTC().Format(time.RFC3339)
 	}
-	if report.CreditsUnlimited != nil {
-		result.CreditsUnlimited, result.CreditsUnlimitedObservedAt = *report.CreditsUnlimited, at
-	}
-	for _, window := range report.Windows {
-		labelPrefix, meter := reportedLimit(report.Provider, window.LimitKey)
-		value := quotaWindow{Seconds: window.Seconds, RemainingPercent: remainingPercent(100 - window.UsedPercent), meter: meter}
-		if !window.ResetAt.IsZero() {
-			value.ResetAt = window.ResetAt.UTC().Format(time.RFC3339)
-		}
-		row := value.row(window.LimitKey, labelPrefix)
-		row.ObservedAt = at
-		result.Quota = append(result.Quota, row)
-	}
-	return result
+	row := value.row(window.LimitKey, labelPrefix)
+	row.ObservedAt = at
+	return row
 }
 
 func quotaHeaderReset(headers http.Header, prefix, resetKey string, at time.Time) time.Time {
@@ -157,50 +139,4 @@ func finiteQuotaHeader(headers http.Header, key string) (float64, bool) {
 func quotaLimitAlias(value string) string {
 	value = strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(value))
 	return strings.TrimPrefix(value, "codex")
-}
-
-// observedAuthQuota rebuilds a credential's quota from its recorded reports,
-// oldest first. A response reports only the windows of the limit it used, so
-// each report updates just the windows it lists. A window drops out once its
-// limit is reported after the window's reset time without it, as the 5-hour
-// window is after an upgrade to a plan that has none.
-func observedAuthQuota(category, revision string, observations []billing.QuotaObservation) *authQuotaResponse {
-	var result *authQuotaResponse
-	reportedAt := make(map[string]time.Time)
-	for _, observation := range observations {
-		if !strings.EqualFold(observation.Provider, category) {
-			continue
-		}
-		if result == nil {
-			result = &authQuotaResponse{AuthRevision: revision, Quota: []quotaRow{}}
-		}
-		decoded := reportQuota(observation.QuotaReport, observation.At)
-		result.FetchedAt = observation.At
-		if decoded.Plan != "" {
-			result.Plan, result.PlanObservedAt = decoded.Plan, observation.At
-		}
-		if !decoded.CreditBalanceObservedAt.IsZero() {
-			result.CreditBalance, result.CreditBalanceObservedAt = decoded.CreditBalance, observation.At
-		}
-		if !decoded.CreditsUnlimitedObservedAt.IsZero() {
-			result.CreditsUnlimited, result.CreditsUnlimitedObservedAt = decoded.CreditsUnlimited, observation.At
-		}
-		for _, row := range decoded.Quota {
-			reportedAt[row.LimitKey] = observation.At
-			if index := slices.IndexFunc(result.Quota, row.sameWindow); index >= 0 {
-				result.Quota[index] = row
-			} else {
-				result.Quota = append(result.Quota, row)
-			}
-		}
-	}
-	if result == nil {
-		return nil
-	}
-	result.Quota = slices.DeleteFunc(result.Quota, func(row quotaRow) bool {
-		resetAt, err := time.Parse(time.RFC3339, row.ResetAt)
-		return err == nil && reportedAt[row.LimitKey].After(row.ObservedAt) && !reportedAt[row.LimitKey].Before(resetAt)
-	})
-	slices.SortStableFunc(result.Quota, compareQuotaWindows)
-	return result
 }

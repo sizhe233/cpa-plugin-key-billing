@@ -6,7 +6,6 @@ type index struct {
 
 // Non-unique indexes named <table>_<name> belong to this module.
 var indexes = map[string][]index{
-	// Names the sources of configured credentials' events.
 	"config_credentials": {
 		{"auth_index", "auth_index"},
 	},
@@ -20,6 +19,7 @@ var indexes = map[string][]index{
 		{"auth_usage", "auth_index, at, provider, billing_model, upstream_model, failed, " +
 			"uncached_input_tokens, cache_read_tokens, cache_write_tokens, billed_output_tokens, currency, total_cost"},
 		{"model_at", eventModelSQL + ", at"},
+		{"request_id", eventRequestIDSQL},
 	},
 	"quota_reports": {
 		// Covers the newest values and the history of a credential's reports.
@@ -40,9 +40,7 @@ var indexes = map[string][]index{
 	},
 }
 
-// quotaReportTables hold what each request's response reported about its
-// credential's quota. A window copies its report's credential, time and plan so
-// that each window's reports are an index range.
+// A window copies its report's credential, time and plan so each window's reports are an index range.
 const quotaReportTables = `
 CREATE TABLE quota_reports (
 	request_event_id  INTEGER PRIMARY KEY REFERENCES request_events(id) ON DELETE CASCADE,
@@ -66,6 +64,22 @@ CREATE TABLE quota_report_windows (
 	reset_at         INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (request_event_id, limit_key, seconds)
 ) WITHOUT ROWID;
+`
+
+const quotaQueriesTable = `
+CREATE TABLE quota_queries (
+	auth_index TEXT    PRIMARY KEY,
+	provider   TEXT    NOT NULL,
+	at         INTEGER NOT NULL,
+	quota_json TEXT    NOT NULL
+);
+`
+
+const credentialTestModelsTable = `
+CREATE TABLE credential_test_models (
+	auth_index TEXT PRIMARY KEY,
+	model      TEXT NOT NULL
+);
 `
 
 // Time columns use Unix nanoseconds; JSON cycles use UTC RFC3339Nano. Amounts
@@ -111,6 +125,8 @@ CREATE TABLE plans (
 	id              TEXT    NOT NULL UNIQUE,
 	name            TEXT    NOT NULL DEFAULT '',
 	windows_json    TEXT    NOT NULL,
+	shared_quota    INTEGER NOT NULL DEFAULT 0,
+	cycles_json     TEXT    NOT NULL DEFAULT '{}',
 	currency        TEXT    NOT NULL DEFAULT 'USD'
 );
 
@@ -121,6 +137,12 @@ CREATE TABLE prices (
 	output_per_1m                   REAL    NOT NULL DEFAULT 0,
 	cache_read_per_1m               REAL,
 	cache_write_per_1m              REAL,
+	image_input_per_1m              REAL,
+	image_cache_read_per_1m         REAL,
+	image_output_per_1m             REAL,
+	audio_input_per_1m              REAL,
+	audio_cache_read_per_1m         REAL,
+	audio_output_per_1m             REAL,
 	long_context_threshold          INTEGER,
 	long_context_input_per_1m       REAL,
 	long_context_output_per_1m      REAL,
@@ -147,53 +169,78 @@ CREATE TABLE reference_prices (
     model_id     TEXT    NOT NULL,
     match_key    TEXT    NOT NULL,
     is_canonical INTEGER NOT NULL,
+    lab_id       TEXT    NOT NULL DEFAULT '',
+    lab_name     TEXT    NOT NULL DEFAULT '',
     rates_json   TEXT,
     PRIMARY KEY (provider_id, model_id)
 );
 
 CREATE TABLE request_events (
-	id                          INTEGER PRIMARY KEY AUTOINCREMENT,
-	at                          INTEGER NOT NULL,
-	scope                       TEXT    NOT NULL,
-	auth_index                  TEXT    NOT NULL DEFAULT '',
-	provider                    TEXT    NOT NULL DEFAULT '',
-	account                     TEXT    NOT NULL DEFAULT '',
-	executor_type               TEXT    NOT NULL DEFAULT '',
-	reasoning_effort            TEXT    NOT NULL DEFAULT '',
-	service_tier                TEXT    NOT NULL DEFAULT '',
-	response_service_tier       TEXT    NOT NULL DEFAULT '',
-	upstream_model              TEXT    NOT NULL DEFAULT '',
-	response_model              TEXT    NOT NULL DEFAULT '',
-	billing_model               TEXT    NOT NULL DEFAULT '',
-	failed                      INTEGER NOT NULL DEFAULT 0,
-	latency_ms                  INTEGER NOT NULL DEFAULT 0,
-	ttft_ms                     INTEGER NOT NULL DEFAULT 0,
-	accounting_quality          TEXT    NOT NULL DEFAULT '',
-	price_source                TEXT    NOT NULL DEFAULT '',
-	reasoning_tokens            INTEGER NOT NULL DEFAULT 0,
-	total_cost                  REAL    NOT NULL DEFAULT 0,
-	uncached_input_cost         REAL    NOT NULL DEFAULT 0,
-	cache_read_cost             REAL    NOT NULL DEFAULT 0,
-	cache_write_cost            REAL    NOT NULL DEFAULT 0,
-	output_cost                 REAL    NOT NULL DEFAULT 0,
-	uncached_input_tokens       INTEGER NOT NULL DEFAULT 0,
-	cache_read_tokens           INTEGER NOT NULL DEFAULT 0,
-	cache_write_tokens          INTEGER NOT NULL DEFAULT 0,
-	billed_output_tokens        INTEGER NOT NULL DEFAULT 0,
-	tiered                      INTEGER NOT NULL DEFAULT 0,
-	long_context                INTEGER NOT NULL DEFAULT 0,
-	threshold_input_tokens      INTEGER NOT NULL DEFAULT 0,
-	applied_input_per_1m        REAL    NOT NULL DEFAULT 0,
-	applied_output_per_1m       REAL    NOT NULL DEFAULT 0,
-	applied_cache_read_per_1m   REAL    NOT NULL DEFAULT 0,
-	applied_cache_write_per_1m  REAL    NOT NULL DEFAULT 0,
-	endpoint                    TEXT    NOT NULL DEFAULT '',
-	transport                   TEXT    NOT NULL DEFAULT '',
-	stream                      INTEGER,
-	execution_json              TEXT    NOT NULL DEFAULT 'null',
-	user_agent                  TEXT    NOT NULL DEFAULT '',
-	x_forwarded_for             TEXT    NOT NULL DEFAULT '',
-	currency                    TEXT    NOT NULL DEFAULT 'USD'
+	id                              INTEGER PRIMARY KEY AUTOINCREMENT,
+	at                              INTEGER NOT NULL,
+	scope                           TEXT    NOT NULL,
+	auth_index                      TEXT    NOT NULL DEFAULT '',
+	provider                        TEXT    NOT NULL DEFAULT '',
+	account                         TEXT    NOT NULL DEFAULT '',
+	executor_type                   TEXT    NOT NULL DEFAULT '',
+	reasoning_effort                TEXT    NOT NULL DEFAULT '',
+	service_tier                    TEXT    NOT NULL DEFAULT '',
+	effective_service_tier          TEXT,
+	response_service_tier           TEXT    NOT NULL DEFAULT '',
+	upstream_model                  TEXT    NOT NULL DEFAULT '',
+	response_model                  TEXT    NOT NULL DEFAULT '',
+	billing_model                   TEXT    NOT NULL DEFAULT '',
+	failed                          INTEGER NOT NULL DEFAULT 0,
+	latency_ms                      INTEGER NOT NULL DEFAULT 0,
+	ttft_ms                         INTEGER NOT NULL DEFAULT 0,
+	accounting_quality              TEXT    NOT NULL DEFAULT '',
+	price_source                    TEXT    NOT NULL DEFAULT '',
+	reasoning_tokens                INTEGER NOT NULL DEFAULT 0,
+	total_cost                      REAL    NOT NULL DEFAULT 0,
+	uncached_input_cost             REAL    NOT NULL DEFAULT 0,
+	cache_read_cost                 REAL    NOT NULL DEFAULT 0,
+	cache_write_cost                REAL    NOT NULL DEFAULT 0,
+	output_cost                     REAL    NOT NULL DEFAULT 0,
+	cache_write_1h_cost             REAL    NOT NULL DEFAULT 0,
+	image_input_cost                REAL    NOT NULL DEFAULT 0,
+	image_cache_read_cost           REAL    NOT NULL DEFAULT 0,
+	image_output_cost               REAL    NOT NULL DEFAULT 0,
+	audio_input_cost                REAL    NOT NULL DEFAULT 0,
+	audio_cache_read_cost           REAL    NOT NULL DEFAULT 0,
+	audio_output_cost               REAL    NOT NULL DEFAULT 0,
+	uncached_input_tokens           INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens               INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens              INTEGER NOT NULL DEFAULT 0,
+	billed_output_tokens            INTEGER NOT NULL DEFAULT 0,
+	cache_write_5m_tokens           INTEGER,
+	cache_write_1h_tokens           INTEGER,
+	image_input_tokens              INTEGER,
+	image_cache_read_tokens         INTEGER,
+	image_output_tokens             INTEGER,
+	audio_input_tokens              INTEGER,
+	audio_cache_read_tokens         INTEGER,
+	audio_output_tokens             INTEGER,
+	tiered                          INTEGER NOT NULL DEFAULT 0,
+	long_context                    INTEGER NOT NULL DEFAULT 0,
+	threshold_input_tokens          INTEGER NOT NULL DEFAULT 0,
+	applied_input_per_1m            REAL    NOT NULL DEFAULT 0,
+	applied_output_per_1m           REAL    NOT NULL DEFAULT 0,
+	applied_cache_read_per_1m       REAL    NOT NULL DEFAULT 0,
+	applied_cache_write_per_1m      REAL    NOT NULL DEFAULT 0,
+	applied_cache_write_1h_per_1m   REAL    NOT NULL DEFAULT 0,
+	applied_image_input_per_1m      REAL    NOT NULL DEFAULT 0,
+	applied_image_cache_read_per_1m REAL    NOT NULL DEFAULT 0,
+	applied_image_output_per_1m     REAL    NOT NULL DEFAULT 0,
+	applied_audio_input_per_1m      REAL    NOT NULL DEFAULT 0,
+	applied_audio_cache_read_per_1m REAL    NOT NULL DEFAULT 0,
+	applied_audio_output_per_1m     REAL    NOT NULL DEFAULT 0,
+	endpoint                        TEXT    NOT NULL DEFAULT '',
+	transport                       TEXT    NOT NULL DEFAULT '',
+	stream                          INTEGER,
+	execution_json                  TEXT    NOT NULL DEFAULT 'null',
+	user_agent                      TEXT    NOT NULL DEFAULT '',
+	x_forwarded_for                 TEXT    NOT NULL DEFAULT '',
+	currency                        TEXT    NOT NULL DEFAULT 'USD'
 );
 
 CREATE TABLE request_errors (
@@ -203,7 +250,7 @@ CREATE TABLE request_errors (
 	body             TEXT    NOT NULL DEFAULT ''
 );
 
-` + quotaReportTables + `
+` + quotaReportTables + quotaQueriesTable + credentialTestModelsTable + `
 CREATE TABLE plugin_logs (
 	id      INTEGER PRIMARY KEY AUTOINCREMENT,
 	at      INTEGER NOT NULL,

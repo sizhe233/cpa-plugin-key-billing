@@ -1,15 +1,78 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"cpa-key-billing/internal/billing"
 )
+
+func TestReferenceLabMigrationKeepsPricesUsableUntilResync(t *testing.T) {
+	raw, err := os.ReadFile("../billing/testdata/models_dev_prices.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var downloads int
+	download := func(context.Context) ([]byte, error) {
+		downloads++
+		return raw, nil
+	}
+	path := filepath.Join(t.TempDir(), "state.db")
+	open := func(path string) (billing.Repository, error) { return Open(path, nil) }
+	cfg := billing.DefaultConfig()
+	cfg.StateFile = path
+	store := billing.NewStore(open, download)
+	if err := store.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.EnsureReferencePrices(); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	legacy, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropTokenDetailColumns(t, legacy)
+	if _, err := legacy.Exec(`
+        ALTER TABLE reference_prices DROP COLUMN lab_id;
+        ALTER TABLE reference_prices DROP COLUMN lab_name;
+        DROP TABLE credential_test_models;
+        PRAGMA user_version = 27;
+    `); err != nil {
+		t.Fatal(err)
+	}
+	legacy.Close()
+
+	downloads = 0
+	migrated := billing.NewStore(open, download)
+	defer migrated.Close()
+	if err := migrated.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if metadata := migrated.ReferencePriceMetadata(); !metadata.Usable || metadata.ContentHash != "" {
+		t.Fatalf("migrated reference metadata = %+v", metadata)
+	}
+	rows, err := migrated.ModelPriceRows([]string{"gpt-4o"}, false)
+	if err != nil || len(rows) != 1 || rows[0].Source != billing.PriceSourceReference || rows[0].Lab != (billing.ModelLab{}) || downloads != 0 {
+		t.Fatalf("migrated rows = %+v, downloads = %d, err = %v", rows, downloads, err)
+	}
+	if _, err := migrated.EnsureReferencePrices(); err != nil || downloads != 1 {
+		t.Fatalf("resync downloads = %d, err = %v", downloads, err)
+	}
+	rows, err = migrated.ModelPriceRows([]string{"gpt-4o"}, false)
+	if err != nil || len(rows) != 1 || rows[0].Lab != (billing.ModelLab{ID: "openai", Name: "openai"}) {
+		t.Fatalf("resynced rows = %+v, err = %v", rows, err)
+	}
+}
 
 func TestV12PriceMigrationPreservesModelIDsAndHistory(t *testing.T) {
 	for _, modelIDs := range [][]string{
@@ -159,7 +222,7 @@ VALUES('legacy-scope','plan',4.5,'[{"kind":"model","value":"model-a"}]');`
 				if snapshot.RequestEventCount != 2 || len(snapshot.State.Prices) != 1 || snapshot.State.Prices["model-a"].ModelID != "model-a" || snapshot.State.Prices["model-a"].InputPer1M != 0 || snapshot.State.Plans[0].Windows[0].PeriodSeconds != 2592000 {
 					t.Fatal("history or prices changed", snapshot)
 				}
-				converted, _ := snapshot.State.FindPlan("legacy-zero")
+				converted := snapshot.State.FindPlan("legacy-zero")
 				cycle := snapshot.State.Keys["zero-active"].Cycles["default"]
 				if converted.Windows[0].PeriodSeconds != 365*24*3600 || cycle.Spending.USD != 2 ||
 					!cycle.EndAt.Equal(time.Unix(0, 123456789).Add(365*24*time.Hour)) || len(snapshot.State.Keys["zero-idle"].Cycles) != 0 {
@@ -610,7 +673,7 @@ func TestRequestEventMetadataMigrationAndRollback(t *testing.T) {
 							t.Fatalf("historical request metadata was invented: %+v", entry)
 						}
 					}
-					if plan, _ := mustLoad(t, database).State.FindPlan("stored"); version >= 13 &&
+					if plan := mustLoad(t, database).State.FindPlan("stored"); version >= 13 &&
 						(plan.Currency != billing.USD || len(plan.Windows) != 1 || plan.Windows[0].Amount != 2.5) {
 						t.Fatalf("stored plan = %+v", plan)
 					}
@@ -769,6 +832,7 @@ func TestRequestErrorReasonMigration(t *testing.T) {
 
 func downgradeToV19(t *testing.T, d *DB) {
 	t.Helper()
+	dropTokenDetailColumns(t, d.db)
 	if _, err := d.db.Exec(`
 		DROP INDEX request_events_auth_usage;
 		DROP INDEX config_credentials_auth_index;
@@ -780,6 +844,8 @@ func downgradeToV19(t *testing.T, d *DB) {
 		ALTER TABLE request_events RENAME COLUMN output_cost TO output_usd;
 		ALTER TABLE prices DROP COLUMN currency;
 		ALTER TABLE plans DROP COLUMN currency;
+		ALTER TABLE plans DROP COLUMN shared_quota;
+		ALTER TABLE plans DROP COLUMN cycles_json;
 		ALTER TABLE config_credentials DROP COLUMN auth_index;
 		ALTER TABLE config_credentials DROP COLUMN type;
 		ALTER TABLE config_credentials DROP COLUMN name;
@@ -789,9 +855,10 @@ func downgradeToV19(t *testing.T, d *DB) {
 		ALTER TABLE config_credentials DROP COLUMN balance_json;
 		ALTER TABLE config_credentials DROP COLUMN config_ref;
 		ALTER TABLE config_credentials DROP COLUMN note;
-		DROP TABLE quota_report_windows; DROP TABLE quota_reports;
+		DROP TABLE quota_report_windows; DROP TABLE quota_reports; DROP TABLE quota_queries; DROP TABLE credential_test_models;
 		ALTER TABLE request_events DROP COLUMN user_agent;
 		ALTER TABLE request_events DROP COLUMN x_forwarded_for;
+		ALTER TABLE request_events DROP COLUMN effective_service_tier;
 		ALTER TABLE request_events ADD COLUMN response_headers_json TEXT NOT NULL DEFAULT '{}';
 		PRAGMA user_version = 19;`); err != nil {
 		t.Fatal(err)
@@ -807,7 +874,7 @@ func TestV18ExecutionMetadataMigrationPreservesAllEvents(t *testing.T) {
 	failed := billing.RequestEvent{At: eventStart.Add(time.Second), Scope: "scope", Failed: true}
 	mustSave(t, database, billing.NewState(), billing.Changes{NormalRequestEvents: []billing.RequestEvent{normal, zero}, RequestErrorEvents: []billing.RequestErrorEvent{{Event: failed, Error: billing.RequestError{StatusCode: 502, Body: "preserved failure"}}}})
 	downgradeToV19(t, database)
-	if _, err := database.db.Exec("ALTER TABLE request_events DROP COLUMN execution_json; PRAGMA user_version=18;"); err != nil {
+	if _, err := database.db.Exec("DROP INDEX request_events_request_id; ALTER TABLE request_events DROP COLUMN execution_json; PRAGMA user_version=18;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.Close(); err != nil {
@@ -819,7 +886,7 @@ func TestV18ExecutionMetadataMigrationPreservesAllEvents(t *testing.T) {
 		t.Fatalf("history changed: %+v", view)
 	}
 	for _, entry := range view.Entries {
-		if entry.Execution != nil {
+		if entry.Execution != nil || entry.EffectiveServiceTier != nil {
 			t.Fatal("invented historical metadata")
 		}
 	}
@@ -839,5 +906,200 @@ func TestV18ExecutionMetadataMigrationPreservesAllEvents(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("execution metadata lost after reopening")
+	}
+}
+
+func dropAudioTokenDetailColumns(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for table, columns := range map[string][]string{
+		"prices":         {"audio_input_per_1m", "audio_cache_read_per_1m", "audio_output_per_1m"},
+		"request_events": {"audio_input_tokens", "audio_cache_read_tokens", "audio_output_tokens", "audio_input_cost", "audio_cache_read_cost", "audio_output_cost", "applied_audio_input_per_1m", "applied_audio_cache_read_per_1m", "applied_audio_output_per_1m"},
+	} {
+		for _, column := range columns {
+			if _, err := db.Exec("ALTER TABLE " + table + " DROP COLUMN " + column); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func dropTokenDetailColumns(t *testing.T, db *sql.DB) {
+	t.Helper()
+	dropAudioTokenDetailColumns(t, db)
+	for table, columns := range map[string][]string{
+		"prices":         {"image_input_per_1m", "image_cache_read_per_1m", "image_output_per_1m"},
+		"request_events": {"cache_write_5m_tokens", "cache_write_1h_tokens", "image_input_tokens", "image_cache_read_tokens", "image_output_tokens", "cache_write_1h_cost", "image_input_cost", "image_cache_read_cost", "image_output_cost", "applied_cache_write_1h_per_1m", "applied_image_input_per_1m", "applied_image_cache_read_per_1m", "applied_image_output_per_1m"},
+	} {
+		for _, column := range columns {
+			if _, err := db.Exec("ALTER TABLE " + table + " DROP COLUMN " + column); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestV29TokenDetailMigrationPreservesRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29.db")
+	database := openDatabase(t, path)
+	events := []billing.RequestEvent{requestEvent("scope", eventStart), {At: eventStart, Scope: "scope"}, {At: eventStart, Scope: "scope", Failed: true}}
+	mustSave(t, database, billing.NewState(), billing.Changes{NormalRequestEvents: events})
+	if err := database.UpsertPrice(billing.CustomPrice{ModelID: "dummy", Currency: billing.USD, PriceRates: billing.PriceRates{InputPer1M: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	before := mustQueryRequestEvents(t, database, billing.RequestEventQuery{})
+	dropTokenDetailColumns(t, database.db)
+	if _, err := database.db.Exec(`PRAGMA user_version=29;
+ CREATE TRIGGER preserve_event_rows BEFORE UPDATE ON request_events BEGIN SELECT RAISE(ABORT,'event rewritten'); END;
+ CREATE TRIGGER preserve_price_rows BEFORE UPDATE ON prices BEGIN SELECT RAISE(ABORT,'price rewritten'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated := openDatabase(t, path)
+	defer migrated.Close()
+	after := mustQueryRequestEvents(t, migrated, billing.RequestEventQuery{})
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("history changed: before=%+v after=%+v", before, after)
+	}
+	if p := mustLoad(t, migrated).State.Prices["dummy"]; p.InputPer1M != 5 ||
+		p.ImageInputPer1M != nil || p.ImageCacheReadPer1M != nil || p.ImageOutputPer1M != nil ||
+		p.AudioInputPer1M != nil || p.AudioCacheReadPer1M != nil || p.AudioOutputPer1M != nil {
+		t.Fatalf("price changed: %+v", p)
+	}
+}
+
+func TestV30AudioTokenMigrationPreservesRowsInvalidatesReferenceCacheAndRollsBack(t *testing.T) {
+	rawCatalog, err := os.ReadFile("../billing/testdata/models_dev_prices.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	path := filepath.Join(t.TempDir(), "v30.db")
+	open := func(path string) (billing.Repository, error) { return Open(path, nil) }
+	cfg := billing.DefaultConfig()
+	cfg.StateFile = path
+
+	seedStore := billing.NewStore(open, func(context.Context) ([]byte, error) { return rawCatalog, nil })
+	if err := seedStore.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	seededMeta, err := seedStore.EnsureReferencePrices()
+	if err != nil || !seededMeta.Usable || seededMeta.ContentHash == "" {
+		t.Fatalf("seeded reference metadata = %+v, err = %v", seededMeta, err)
+	}
+	seedStore.Close()
+
+	database, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgIn, imgRead, imgOut := int64(40), int64(20), int64(10)
+	normal := requestEvent("scope", now)
+	normal.Cost.ImageInputTokens, normal.Cost.ImageCacheReadTokens, normal.Cost.ImageOutputTokens = &imgIn, &imgRead, &imgOut
+	normal.Cost.ImageInput, normal.Cost.ImageCacheRead, normal.Cost.ImageOutput = .00032, .00004, .00032
+	normal.Cost.AppliedImageInputPer1M, normal.Cost.AppliedImageCacheReadPer1M, normal.Cost.AppliedImageOutputPer1M = 8, 2, 32
+	mustSave(t, database, billing.NewState(), billing.Changes{
+		NormalRequestEvents: []billing.RequestEvent{normal, {At: now.Add(time.Second), Scope: "scope"}},
+		RequestErrorEvents: []billing.RequestErrorEvent{{
+			Event: billing.RequestEvent{At: now.Add(2 * time.Second), Scope: "scope"},
+			Error: billing.RequestError{StatusCode: 502, ErrorType: "upstream_error", Body: "preserved failure"},
+		}},
+	})
+	if err := database.UpsertPrice(billing.CustomPrice{
+		ModelID: "dummy", Currency: billing.USD,
+		PriceRates: billing.PriceRates{InputPer1M: 5, ImageInputPer1M: price(8), ImageCacheReadPer1M: price(0), ImageOutputPer1M: price(32)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeEvents, err := database.RequestEvents(billing.RequestEventQuery{}, time.Time{})
+	if err != nil || len(beforeEvents.Entries) != 3 {
+		t.Fatalf("before events = %+v, err = %v", beforeEvents, err)
+	}
+	beforeErrors, err := database.RequestErrors(billing.RequestErrorQuery{}, time.Time{})
+	if err != nil || len(beforeErrors.Entries) != 1 {
+		t.Fatalf("before errors = %+v, err = %v", beforeErrors, err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	dropAudioTokenDetailColumns(t, raw)
+	if _, err := raw.Exec(`PRAGMA user_version = 30;
+		CREATE TRIGGER reject_metadata_update BEFORE UPDATE ON reference_prices_metadata
+		BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if failedOpen, err := Open(path, nil); err == nil {
+		failedOpen.Close()
+		t.Fatal("v30 migration succeeded despite metadata update failure")
+	}
+	var version, audioCols int
+	var storedHash string
+	if err := raw.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 30 {
+		t.Fatalf("version after rollback = %d, err = %v, want 30", version, err)
+	}
+	if err := raw.QueryRow(`SELECT
+		(SELECT count(*) FROM pragma_table_info('prices') WHERE name LIKE 'audio_%') +
+		(SELECT count(*) FROM pragma_table_info('request_events') WHERE name LIKE '%audio_%')`).Scan(&audioCols); err != nil || audioCols != 0 {
+		t.Fatalf("audio columns after rollback = %d, err = %v", audioCols, err)
+	}
+	if err := raw.QueryRow("SELECT content_hash FROM reference_prices_metadata WHERE id = 1").Scan(&storedHash); err != nil || storedHash != seededMeta.ContentHash {
+		t.Fatalf("content_hash after rollback = %q, err = %v", storedHash, err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER reject_metadata_update;
+		CREATE TRIGGER preserve_event_rows BEFORE UPDATE ON request_events BEGIN SELECT RAISE(ABORT, 'event rewritten'); END;
+		CREATE TRIGGER preserve_price_rows BEFORE UPDATE ON prices BEGIN SELECT RAISE(ABORT, 'price rewritten'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	var downloads int
+	failDownload := true
+	migrated := billing.NewStore(open, func(context.Context) ([]byte, error) {
+		downloads++
+		if failDownload {
+			return nil, fmt.Errorf("network unavailable")
+		}
+		return rawCatalog, nil
+	})
+	defer migrated.Close()
+	if err := migrated.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if meta := migrated.ReferencePriceMetadata(); !meta.Usable || meta.ContentHash != "" || downloads != 0 {
+		t.Fatalf("migrated reference metadata = %+v, downloads = %d", meta, downloads)
+	}
+	// A failed sync must not block price resolution or invalidate stored reference prices.
+	if resolved, _, err := migrated.ResolveModelPrice("gpt-4o", "", true); err != nil || resolved.Source != billing.PriceSourceReference || downloads != 1 {
+		t.Fatalf("reference price during outage = %+v, downloads = %d, err = %v", resolved, downloads, err)
+	}
+	// Identical catalog content must be reparsed once downloads succeed.
+	failDownload = false
+	if refreshed, err := migrated.RefreshReferencePrices(); err != nil || !refreshed.Changed || !refreshed.Metadata.Usable ||
+		refreshed.Metadata.Version != seededMeta.Version+1 || refreshed.Metadata.ContentHash != seededMeta.ContentHash {
+		t.Fatalf("recovery refresh = %+v, err = %v", refreshed, err)
+	}
+	migrated.Close()
+
+	db := openDatabase(t, path)
+	assertMigratedSchema(t, db)
+	afterEvents, err := db.RequestEvents(billing.RequestEventQuery{}, time.Time{})
+	if err != nil || !reflect.DeepEqual(beforeEvents, afterEvents) {
+		t.Fatalf("migrated events changed: before=%+v after=%+v err=%v", beforeEvents, afterEvents, err)
+	}
+	afterErrors, err := db.RequestErrors(billing.RequestErrorQuery{}, time.Time{})
+	if err != nil || !reflect.DeepEqual(beforeErrors, afterErrors) {
+		t.Fatalf("migrated errors changed: before=%+v after=%+v err=%v", beforeErrors, afterErrors, err)
+	}
+	if p := mustLoad(t, db).State.Prices["dummy"]; p.InputPer1M != 5 ||
+		p.ImageInputPer1M == nil || *p.ImageInputPer1M != 8 || p.ImageCacheReadPer1M == nil || *p.ImageCacheReadPer1M != 0 ||
+		p.ImageOutputPer1M == nil || *p.ImageOutputPer1M != 32 ||
+		p.AudioInputPer1M != nil || p.AudioCacheReadPer1M != nil || p.AudioOutputPer1M != nil {
+		t.Fatalf("migrated price = %+v", p)
 	}
 }

@@ -15,7 +15,21 @@ type memoryRepository struct {
 	requestErrors   []RequestErrorEvent
 	pluginLogs      []PluginLog
 	fail            error
+	lookupFail      error
+	lookups         int
 	closeFail       error
+}
+
+func (r *memoryRepository) HasRequestEvent(scope, requestID string) (bool, error) {
+	r.lookups++
+	if r.lookupFail != nil {
+		return false, r.lookupFail
+	}
+	matches := func(event RequestEvent) bool {
+		return event.Scope == scope && event.Execution != nil && event.Execution.RequestID == requestID
+	}
+	return slices.ContainsFunc(r.requestEvents, matches) ||
+		slices.ContainsFunc(r.requestErrors, func(event RequestErrorEvent) bool { return matches(event.Event) }), nil
 }
 
 func (r *memoryRepository) CredentialUsageStats([]string, string, time.Time, time.Time, ExchangeRate) (map[string]CredentialUsageStats, error) {
@@ -30,6 +44,16 @@ func (r *memoryRepository) QuotaWindowHistories(string, string, time.Time, time.
 	return nil, r.fail
 }
 
+func (r *memoryRepository) SaveQuotaQuery(string, QuotaQuery, time.Time) error { return r.fail }
+
+func (r *memoryRepository) QuotaQueries([]string, time.Time) (map[string]QuotaQuery, error) {
+	return map[string]QuotaQuery{}, r.fail
+}
+
+func (r *memoryRepository) SetCredentialTestModel(string, string) error { return r.fail }
+
+func (r *memoryRepository) CredentialTestModel(string) (string, error) { return "", r.fail }
+
 func (r *memoryRepository) UsageTotal(string, UsageQuery, ExchangeRate) (UsageTotal, error) {
 	return UsageTotal{}, r.fail
 }
@@ -38,7 +62,7 @@ func (r *memoryRepository) UsageByModel(string, UsageQuery, ExchangeRate) ([]Mod
 	return nil, r.fail
 }
 
-func (r *memoryRepository) UsageSources(string, UsageQuery) ([]string, error) {
+func (r *memoryRepository) UsageCredentials(string, UsageQuery) ([]string, error) {
 	return nil, r.fail
 }
 
@@ -106,8 +130,6 @@ func keptPluginLogs(entries []PluginLog, cutoff time.Time) []PluginLog {
 	return kept
 }
 
-// Prices share the loaded state; Store publishes each change after these
-// methods report whether the write succeeded.
 func (r *memoryRepository) UpsertPrice(CustomPrice) error { return r.fail }
 
 func (r *memoryRepository) DeletePrice(string) error { return r.fail }

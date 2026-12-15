@@ -2,11 +2,13 @@
 
 import argparse
 import bisect
+import copy
 import hashlib
 import json
 import math
 import random
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -21,6 +23,7 @@ UI_DIR = ROOT / "internal" / "plugin" / "web"
 UI_INCLUDE = re.compile(r"/\*([a-z0-9-]+\.(?:css|js))\*/")
 API_BASE = "/v0/management/plugins/cpa-key-billing"
 RESOURCE_BASE = "/v0/resource/plugins/cpa-key-billing"
+CONFIG_API_KEYS = "/v8/management/config/api-keys"
 NOW = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 CALLER_SCOPE_SALT = b"cli-proxy-api:caller-scope:v1\0"
 
@@ -289,8 +292,9 @@ PLANS = [
         {"id": "budget", "name": "生产预算", "amount": 1000,
          "period_seconds": 2592000, "cycle_anchor_at": iso((NOW + timedelta(days=15)).replace(hour=0))},
     ]},
-    {"id": "project-credit", "name": "项目额度", "currency": "CNY", "windows": [
-        {"id": "budget", "name": "项目预算", "amount": 700, "period_seconds": 864000},
+    {"id": "project-credit", "name": "项目共享额度", "currency": "CNY", "shared_quota": True, "windows": [
+        {"id": "budget", "name": "项目预算", "amount": 700, "period_seconds": 864000,
+         "cycle_anchor_at": iso(NOW + timedelta(days=5))},
     ]},
 ]
 
@@ -298,19 +302,16 @@ PLANS = [
 QUOTA_CYCLES = {}
 
 
-def refresh_key_quota(key):
-    plan = next((item for item in PLANS if item["id"] == key["plan_id"]), None)
-    previous = QUOTA_CYCLES.get(key["scope"], {})
+def quota_view(plan, previous, keep_expired=False):
     cycles = {}
     now = datetime.now(timezone.utc)
-    key.update(plan_name=plan["name"] if plan else "", unlimited=plan is None, blocked=False, windows=[])
-    key.pop("retry_at", None)
+    view = dict(shared_quota=bool(plan and plan.get("shared_quota")), unlimited=plan is None, blocked=False, windows=[])
     for window in plan["windows"] if plan else []:
         cycle = previous.get(window["id"], {})
-        started = (cycle.get("plan_id") == key["plan_id"]
+        started = (cycle.get("plan_id") == plan["id"]
                    and cycle.get("period_seconds") == window["period_seconds"]
                    and cycle.get("cycle_anchor_at") == window.get("cycle_anchor_at")
-                   and (key.get("deleted_at") or datetime.fromisoformat(cycle["end_at"].replace("Z", "+00:00")) > now))
+                   and (keep_expired or datetime.fromisoformat(cycle["end_at"].replace("Z", "+00:00")) > now))
         if started:
             cycles[window["id"]] = cycle
         else:
@@ -328,18 +329,41 @@ def refresh_key_quota(key):
                           ("amount", window.get("amount", 0), cycle.get("spent", 0)),
                           ("tokens", window.get("token_limit", 0), cycle.get("used_tokens", 0)),
                           ("requests", window.get("request_limit", 0), cycle.get("used_requests", 0))] if limit > 0]
-        view = dict(id=window["id"], name=window["name"], period_seconds=window["period_seconds"],
+        row = dict(id=window["id"], name=window["name"], period_seconds=window["period_seconds"],
                     started=started, blocked=any(dimension["blocked"] for dimension in dimensions),
                     dimensions=dimensions)
         if window.get("cycle_anchor_at"):
-            view["cycle_anchor_at"] = window["cycle_anchor_at"]
+            row["cycle_anchor_at"] = window["cycle_anchor_at"]
         if started:
-            view.update(start_at=cycle["start_at"], end_at=cycle["end_at"])
-        if view["blocked"]:
-            key["blocked"] = True
-            key["retry_at"] = max(key.get("retry_at", ""), view["end_at"])
-        key["windows"].append(view)
-    QUOTA_CYCLES[key["scope"]] = cycles
+            row.update(start_at=cycle["start_at"], end_at=cycle["end_at"])
+        if row["blocked"]:
+            view["blocked"] = True
+            view["retry_at"] = max(view.get("retry_at", ""), row["end_at"])
+        view["windows"].append(row)
+    return view, cycles
+
+
+SHARED_QUOTA_CYCLES = {}
+
+
+def refresh_key_quota(key):
+    plan = next((item for item in PLANS if item["id"] == key["plan_id"]), None)
+    shared = bool(plan and plan.get("shared_quota"))
+    owner = plan["id"] if shared else key["scope"]
+    store = SHARED_QUOTA_CYCLES if shared else QUOTA_CYCLES
+    view, store[owner] = quota_view(plan, store.get(owner, {}), bool(key.get("deleted_at") and not shared))
+    key.pop("retry_at", None)
+    key.update(plan_name=plan["name"] if plan else "", **view)
+
+
+def plan_views():
+    result = []
+    for plan in PLANS:
+        row = dict(plan)
+        if plan.get("shared_quota"):
+            row["quota"], SHARED_QUOTA_CYCLES[plan["id"]] = quota_view(plan, SHARED_QUOTA_CYCLES.get(plan["id"], {}))
+        result.append(row)
+    return result
 
 
 AUTOMATION_CREDENTIAL_REF = "sha256:" + "f" * 64
@@ -406,6 +430,8 @@ AUTH_FILES = [
         "disabled": False,
         "unavailable": False,
         "priority": 0,
+        "organization_type": "claude_pro",
+        "rate_limit_tier": "default_claude_pro",
         "quota_supported": True,
     },
     {
@@ -427,8 +453,9 @@ AUTH_FILES = [
         "email": "ai-lab@example.com",
         "disabled": False,
         "unavailable": False,
-        "priority": 5,
-        "weight": 5,
+        "priority": 0,
+        "weight": 1,
+        "requires_sign_in": True,
         "quota_supported": True,
     },
     {
@@ -449,60 +476,70 @@ AUTH_FILES = [
         "disabled": False,
         "unavailable": False,
         "priority": 1,
+        "quota_blocked": True,
         "quota_supported": True,
     },
 ]
 
-# CPA's per-type lists of configured upstream API keys, with the auth index CPA reports for each
-# loaded credential. Keys are synthetic; a disabled compatible provider is not loaded, so it has none.
-AI_PROVIDER_LISTS = {
-    "claude-api-key": [
-        {"api-key": "sk-ant-dummy-claude-0000000001", "auth-index": "ai-demo-claude"},
-        {"api-key": "sk-dummy-deepseek-anthropic-0001", "base-url": "https://api.deepseek.com/anthropic",
-         "priority": 5, "weight": 3, "auth-index": "ai-demo-claude-deepseek"},
+# Auth file fields that only CPA's v8 credential list reports.
+V8_CREDENTIAL_FIELDS = ("organization_type", "rate_limit_tier", "requires_sign_in", "quota_blocked")
+
+# CPA v8's groups of configured upstream API keys, with the auth index CPA injects for each loaded
+# credential. Keys are synthetic; a disabled compatible provider is not loaded, so it has none.
+AI_PROVIDER_GROUPS = {
+    "gemini": [
+        {"name": "gemini-1", "keys": [
+            {"api-key": "AIzaDummyGeminiKey0000000000001", "excluded-models": ["*"], "auth_index": "ai-demo-gemini"}]},
+        # The first key inherits the group's settings; the second overrides them with explicit empty values.
+        {"name": "Gemini Pool", "priority": 7, "excluded-models": ["*"], "keys": [
+            {"api-key": "AIzaDummyGeminiPool000000001001", "auth_index": "ai-demo-gemini-pool-1"},
+            {"api-key": "AIzaDummyGeminiPool000000001002", "priority": 0, "excluded-models": [], "auth_index": "ai-demo-gemini-pool-2"},
+        ]},
     ],
-    "codex-api-key": [
-        {"api-key": "sk-proxy-dummy-codex-relay-7f3a", "base-url": "https://relay.example.com/v1", "prefix": "codex",
-         "priority": 10, "weight": 10, "auth-index": "ai-demo-codex-relay"},
+    "interactions": [],
+    "vertex": [
+        {"name": "Vertex AI", "base-url": "https://aiplatform.googleapis.com",
+         "keys": [{"api-key": "vertex-dummy-key-0000000000001", "auth_index": "ai-demo-vertex"}]},
     ],
-    "gemini-api-key": [
-        {"api-key": "AIzaDummyGeminiKey0000000000001", "excluded-models": ["*"], "auth-index": "ai-demo-gemini"},
+    "codex": [
+        {"name": "Codex Relay", "base-url": "https://relay.example.com/v1", "prefix": "codex", "keys": [
+            {"api-key": "sk-proxy-dummy-codex-relay-7f3a", "priority": 10, "weight": 10, "auth_index": "ai-demo-codex-relay"}]},
     ],
-    "interactions-api-key": [],
-    "vertex-api-key": [
-        {"api-key": "vertex-dummy-key-0000000000001", "base-url": "https://aiplatform.googleapis.com", "auth-index": "ai-demo-vertex"},
+    "claude": [
+        {"name": "Anthropic", "keys": [{"api-key": "sk-ant-dummy-claude-0000000001", "auth_index": "ai-demo-claude"}]},
+        {"name": "DeepSeek", "base-url": "https://api.deepseek.com/anthropic", "priority": 5,
+         "keys": [{"api-key": "sk-dummy-deepseek-anthropic-0001", "weight": 3, "auth_index": "ai-demo-claude-deepseek"}]},
     ],
-    "xai-api-key": [
-        {"api-key": "xai-dummy-key-00000000000000001", "base-url": "https://api.x.ai/v1", "auth-index": "ai-demo-xai"},
+    "xai": [
+        {"name": "xAI", "base-url": "https://api.x.ai/v1",
+         "keys": [{"api-key": "xai-dummy-key-00000000000000001", "auth_index": "ai-demo-xai"}]},
     ],
-    "meta-api-key": [
-        {"api-key": "meta-dummy-key-0000000000000001", "base-url": "https://api.llama.com/compat/v1", "auth-index": "ai-demo-meta"},
+    "meta": [
+        {"name": "Llama API", "base-url": "https://api.llama.com/compat/v1",
+         "keys": [{"api-key": "meta-dummy-key-0000000000000001", "auth_index": "ai-demo-meta"}]},
     ],
     "openai-compatibility": [
         {"name": "openrouter", "base-url": "https://openrouter.ai/api/v1", "priority": 3,
-         "api-key-entries": [{"api-key": "sk-or-v1-dummy-000000000000000001", "weight": 2, "auth-index": "ai-demo-openrouter"}]},
-        {"name": "deepseek", "base-url": "https://api.deepseek.com/v1", "api-key-entries": [
-            {"api-key": "sk-dummy-deepseek-00000000000001", "auth-index": "ai-demo-deepseek-1"},
-            {"api-key": "sk-dummy-deepseek-00000000000002", "weight": 0, "auth-index": "ai-demo-deepseek-2"},
+         "keys": [{"api-key": "sk-or-v1-dummy-000000000000000001", "weight": 2, "auth_index": "ai-demo-openrouter"}]},
+        {"name": "deepseek", "base-url": "https://api.deepseek.com/v1", "keys": [
+            {"api-key": "sk-dummy-deepseek-00000000000001", "auth_index": "ai-demo-deepseek-1"},
+            {"api-key": "sk-dummy-deepseek-00000000000002", "weight": 0, "auth_index": "ai-demo-deepseek-2"},
         ]},
         {"name": "kimi", "base-url": "https://api.moonshot.cn/v1",
-         "api-key-entries": [{"api-key": "sk-dummy-kimi-00000000000000001", "auth-index": "ai-demo-kimi"}]},
+         "keys": [{"api-key": "sk-dummy-kimi-00000000000000001", "auth_index": "ai-demo-kimi"}]},
         {"name": "siliconflow", "base-url": "https://api.siliconflow.cn/v1",
-         "api-key-entries": [{"api-key": "sk-dummy-siliconflow-expired-01", "auth-index": "ai-demo-siliconflow"}]},
+         "keys": [{"api-key": "sk-dummy-siliconflow-expired-01", "auth_index": "ai-demo-siliconflow"}]},
         {"name": "stepfun", "base-url": "https://api.stepfun.ai/v1",
-         "api-key-entries": [{"api-key": "dummy-stepfun-key-000000000001", "auth-index": "ai-demo-stepfun"}]},
-        {"name": "local", "base-url": "http://127.0.0.1:11434/v1", "auth-index": "ai-demo-local"},
+         "keys": [{"api-key": "dummy-stepfun-key-000000000001", "auth_index": "ai-demo-stepfun"}]},
+        {"name": "local", "base-url": "http://127.0.0.1:11434/v1", "keys": [], "auth_index": "ai-demo-local"},
         {"name": "legacy", "base-url": "https://legacy.example.com/v1", "disabled": True,
-         "api-key-entries": [{"api-key": "sk-dummy-legacy-000000000000001"}]},
+         "keys": [{"api-key": "sk-dummy-legacy-000000000000001"}]},
     ],
 }
+AI_PROVIDER_LOCK = threading.Lock()
 
-# CPA v8 names every group of keys; each entry above forms its own group, as in a migrated legacy configuration.
-# The page reads OpenAI-compatible provider names from the v0 lists.
-AI_PROVIDER_GROUP_NAMES = {
-    "ai-demo-claude": "Anthropic", "ai-demo-claude-deepseek": "DeepSeek", "ai-demo-codex-relay": "Codex Relay",
-    "ai-demo-gemini": "gemini-1", "ai-demo-vertex": "Vertex AI", "ai-demo-xai": "xAI", "ai-demo-meta": "Llama API",
-}
+# The provider type behind each of CPA's flat v0 lists.
+AI_PROVIDER_LISTS = {kind if kind == "openai-compatibility" else kind + "-api-key": kind for kind in AI_PROVIDER_GROUPS}
 
 # Balance responses of the upstreams the page queries, keyed by the request URL.
 AI_BALANCE_RESPONSES = {
@@ -517,26 +554,51 @@ AI_BALANCE_RESPONSES = {
 }
 
 
-def ai_provider_credentials():
-    for field, entries in AI_PROVIDER_LISTS.items():
-        for entry in entries:
-            for credential in entry.get("api-key-entries") or [entry]:
-                if credential.get("auth-index"):
-                    yield credential
+def runtime_credential_ref(auth_index):
+    return "sha256:" + hashlib.sha256(("cpa-key-billing:credential:v1\0config:" + auth_index).encode()).hexdigest()
 
 
-def ai_provider_groups():
-    return {field.removesuffix("-api-key"): [
-        {"name": AI_PROVIDER_GROUP_NAMES[entry["auth-index"]], "keys": [{"api-key": entry["api-key"], "auth_index": entry["auth-index"]}]}
-        for entry in entries] for field, entries in AI_PROVIDER_LISTS.items() if field != "openai-compatibility"}
+def ai_provider_credentials(groups):
+    """Yields each credential's identity and the key, or keyless group, that holds its auth index."""
+    for group in groups:
+        for entry in group["keys"] or [group]:
+            fields = {**group, **entry}
+            yield json.dumps([fields.get(name) for name in ("base-url", "api-key", "proxy-url")]), entry
 
 
-def without_auth_indexes(value):
-    if isinstance(value, list):
-        return [without_auth_indexes(item) for item in value]
-    if isinstance(value, dict):
-        return {key: without_auth_indexes(item) for key, item in value.items() if key != "auth-index"}
-    return value
+def complete_provider_groups(groups):
+    """Tells whether a written body lists whole groups, each with its keys and without runtime fields."""
+    return isinstance(groups, list) and all(
+        isinstance(group, dict) and isinstance(group.get("keys"), list)
+        and all(isinstance(entry, dict) for entry in group["keys"])
+        and not any("auth_index" in entry for entry in [group, *group["keys"]])
+        for group in groups)
+
+
+def restore_auth_indexes(groups, previous):
+    """Gives written groups, which carry no runtime fields, the auth indexes of the credentials they keep."""
+    indexes = {}
+    for identity, entry in ai_provider_credentials(previous):
+        if "auth_index" in entry:
+            indexes.setdefault(identity, []).append(entry["auth_index"])
+    for identity, entry in ai_provider_credentials(groups):
+        if indexes.get(identity):
+            entry["auth_index"] = indexes[identity].pop(0)
+
+
+def ai_provider_list(kind):
+    """Flattens groups into CPA's v0 list: one unnamed entry per key, except that compatible providers stay whole."""
+    def v0_entry(fields, *omitted):
+        return {"auth-index" if name == "auth_index" else name: value for name, value in fields.items() if name not in omitted}
+
+    groups = AI_PROVIDER_GROUPS[kind]
+    if kind == "openai-compatibility":
+        return [{**v0_entry(group, "keys"), "api-key-entries": [v0_entry(key) for key in group["keys"]]} for group in groups]
+    return [v0_entry({**group, **key}, "name", "keys") for group in groups for key in group["keys"]]
+
+
+def strong_etag(payload):
+    return '"' + hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest() + '"'
 
 
 AUTH_FILE_CREDENTIAL_REFS = {
@@ -548,7 +610,7 @@ AUTH_FILE_CREDENTIAL_REFS = {
 }
 
 for auth_file in AUTH_FILES:
-    auth_file["cache_revision"] = iso(NOW - timedelta(minutes=5))
+    auth_file["revision"] = iso(NOW - timedelta(minutes=5))
 
 AUTH_CATEGORY_ORDER = {"claude": 0, "antigravity": 1, "codex": 2, "xai": 3, "kimi": 4}
 AUTH_FILES.sort(
@@ -566,24 +628,14 @@ def auth_file_views(files, query, scope=""):
     views = []
     for index, item in enumerate(files):
         rows = [entry for entry in entries if entry["auth_index"] == item["auth_index"]]
-        view = {field: value for field, value in item.items() if field not in ("id_token", "email")}
+        view = {field: value for field, value in item.items() if field not in ("id_token", "email", *V8_CREDENTIAL_FIELDS)}
         view["weight"] = item.get("weight", 1)
         view["title"] = item.get("email") or item["name"].removesuffix(".json")
         view["usage"] = credential_usage(rows)
         view["in_flight"] = 0 if item["disabled"] else (1 if scope else 3)
-        if item["category"] in ("codex", "claude"):
-            quota = auth_file_quota({"auth_index": [item["auth_index"]]})
-            observed_at = iso(NOW - timedelta(minutes=6 + index))
-            view["quota"] = {
-                "fetched_at": observed_at,
-                "plan": quota.get("plan", ""), "plan_observed_at": observed_at,
-                "quota": [{**row, "observed_at": observed_at} for row in quota["quota"] if "reset_at" in row],
-            }
-            if item["category"] == "codex":
-                view["quota"].update(
-                    credit_balance=quota.get("credit_balance", ""), credit_balance_observed_at=observed_at,
-                    credits_unlimited=quota.get("credits_unlimited", False), credits_unlimited_observed_at=observed_at,
-                )
+        quota = QUERIED_QUOTAS.get(item["auth_index"]) or reported_quota(item, iso(NOW - timedelta(minutes=6 + index)))
+        if quota:
+            view["quota"] = quota
         if item["disabled"]:
             view.update(quota_supported=False, quota_unavailable_reason="Auth file is disabled",
                         quota_unavailable_message={"message_key": "backend.auth_file_is_disabled"})
@@ -619,7 +671,32 @@ def credential_usage(rows):
 
 CODEX_MODELS = ("gpt-5.6-sol", "gpt-5.6-luna", "codex-auto-review")
 CLAUDE_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5")
-SPARK_MODELS = ("gpt-5.3-codex-spark",)
+# Models each credential type serves; a disabled credential is unregistered and serves none.
+SERVED_MODELS = {
+    "codex": [*CODEX_MODELS, "gpt-5.5", "gpt-image-2"],
+    "claude": list(CLAUDE_MODELS),
+    "antigravity": ["gemini-3-flash", "gemini-4-argon", "claude-sonnet-4-6", "gpt-oss-120b"],
+    "kimi": ["kimi-k3"],
+    "xai": ["grok-4.7", "grok-build-0.1"],
+    "openai-compatibility": ["deepseek-v4", "deepseek-v4-flash", "codex/deepseek-v4-flash-vision-exp"],
+}
+CREDENTIAL_TEST_MODELS = {}
+
+
+def served_models(auth_index):
+    credential = next(item for item in [*AUTH_FILES, *CONFIG_CREDENTIALS.values()] if item["auth_index"] == auth_index)
+    return [] if credential["disabled"] else SERVED_MODELS.get(credential.get("category") or credential["type"], ["gpt-5.5"])
+
+
+def test_credential(auth_index):
+    """Answers like a pinned chat request; the unavailable Kimi file stands in for an upstream rejection."""
+    model = CREDENTIAL_TEST_MODELS.get(auth_index) or served_models(auth_index)[0]
+    time.sleep(1.2)
+    if auth_index != "auth-demo-kimi":
+        return 200, {"model": model, "latency_ms": 1184}
+    detail = 'host_call_failed：{"error":{"message":"Invalid authentication credentials","type":"invalid_request_error"}}'
+    return 502, {"error": {"code": "connection_failed", "message": f"Connection test with {model} failed: {detail}",
+                           "message_key": "backend.connection_test_with_value_failed_value", "message_params": {"v0": model, "v1": detail}}}
 
 
 def model_split(tokens, cost_usd, models):
@@ -647,11 +724,13 @@ def quota_usage(tokens, cost_usd, models=CODEX_MODELS):
 QUOTA_WINDOW_LENGTHS = {"5 小时限额": timedelta(hours=5), "周限额": timedelta(days=7), "月度额度": timedelta(days=30)}
 
 
-def quota_row(label, remaining_percent, reset_seconds, **extra):
-    reset_at = NOW + timedelta(seconds=reset_seconds)
-    row = {"label": label, "remaining_percent": remaining_percent, "reset_at": iso(reset_at), **extra}
+def quota_row(label, remaining_percent, reset_seconds, *, include=(), exclude=(), **extra):
+    reset_at, length = NOW + timedelta(seconds=reset_seconds), QUOTA_WINDOW_LENGTHS[label]
+    models = {key: list(values) for key, values in (("include", include), ("exclude", exclude)) if values}
+    row = {"label": label, "remaining_percent": remaining_percent, "reset_at": iso(reset_at),
+           "window_seconds": int(length.total_seconds()), "meter": {"models": models} if models else {}, **extra}
     if "usage" in row:
-        row["usage_query"] = {"from": iso(reset_at - QUOTA_WINDOW_LENGTHS[label]), "to": iso(NOW)}
+        row["usage_query"] = {"from": iso(reset_at - length), "to": iso(NOW), **models}
     return row
 
 
@@ -674,22 +753,6 @@ AUTH_FILE_QUOTAS = {
         ],
         "quota": [
             quota_row("周限额", 62, 432000, limit_key="codex", **quota_usage(48_612_340, 36.2)),
-            quota_row(
-                "5 小时限额",
-                100,
-                18000,
-                label_prefix="GPT-5.3-Codex-Spark ",
-                limit_key="GPT-5.3-Codex-Spark",
-                **quota_usage(0, 0),
-            ),
-            quota_row(
-                "周限额",
-                100,
-                604800,
-                label_prefix="GPT-5.3-Codex-Spark ",
-                limit_key="GPT-5.3-Codex-Spark",
-                **quota_usage(0, 0),
-            ),
         ],
     },
     "auth-demo-codex-plus": {
@@ -718,12 +781,18 @@ AUTH_FILE_QUOTAS = {
         ],
     },
     "auth-demo-antigravity": {
-        "plan": "Google AI Pro",
+        "plan": "Pro",
         "quota": [
-            quota_row("5 小时限额", 99, 10800, group_label="Claude and GPT Models"),
-            quota_row("周限额", 99, 518400, group_label="Claude and GPT Models"),
-            quota_row("5 小时限额", 82, 14400, group_label="Gemini Models"),
-            quota_row("周限额", 93, 432000, group_label="Gemini Models"),
+            quota_row("5 小时限额", 100, 9300, group_label="Gemini Models",
+                      include=("gemini-",), exclude=("gemini-4-argon",), **quota_usage(1_520, 0.002, ("gemini-3-flash",))),
+            quota_row("周限额", 100, 568800, group_label="Gemini Models",
+                      include=("gemini-",), exclude=("gemini-4-argon",), **quota_usage(22_814, 0.03, ("gemini-3-flash",))),
+            quota_row("5 小时限额", 100, 14400, group_label="Claude and GPT models",
+                      include=("claude-", "gpt-"), **quota_usage(0, 0, ("claude-sonnet-4-6", "gpt-oss-120b"))),
+            quota_row("周限额", 99, 568740, group_label="Claude and GPT models",
+                      include=("claude-", "gpt-"), **quota_usage(0, 0, ("claude-sonnet-4-6", "gpt-oss-120b"))),
+            quota_row("周限额", 100, 568800, group_label="Gemini 4 Argon",
+                      include=("gemini-4-argon",), **quota_usage(17_024, 0.05, ("gemini-4-argon",))),
         ],
     },
     "auth-demo-kimi": {
@@ -744,19 +813,30 @@ AUTH_FILE_QUOTAS = {
 }
 
 
+def auth_quota_view(auth_file, quota, observed_at):
+    rows = [{**public_fields(row, auth_file), "observed_at": observed_at} for row in localized_quota_labels(quota["quota"])]
+    return {**quota, "quota": rows}
+
+
+def reported_quota(auth_file, observed_at):
+    """What Codex and Claude responses reported: their windows, plan and credits, but no manual resets."""
+    if auth_file["category"] not in ("codex", "claude"):
+        return None
+    quota = AUTH_FILE_QUOTAS[auth_file["auth_index"]]
+    rows = [REPORTED_WINDOWS.get((auth_file["auth_index"], row["label"]), row) for row in quota["quota"] if "limit_key" in row]
+    fields = {key: quota[key] for key in ("plan", "credit_balance") if key in quota}
+    return auth_quota_view(auth_file, {**fields, "quota": rows}, observed_at)
+
+
 def auth_file_quota(query):
+    """Queries the upstream quota, which the plugin keeps in place of the auth file's previous query."""
     auth_index = query.get("auth_index", [""])[0]
     quota = AUTH_FILE_QUOTAS.get(auth_index)
     if quota is None:
         return None
     auth_file = next(item for item in AUTH_FILES if item["auth_index"] == auth_index)
-    result = {
-        "auth_revision": auth_file["cache_revision"],
-        "fetched_at": iso(NOW),
-        **quota,
-    }
-    result["quota"] = [public_fields(row, auth_file) for row in localized_quota_labels(result["quota"])]
-    return result
+    QUERIED_QUOTAS[auth_index] = auth_quota_view(auth_file, {"fetched_at": iso(NOW), **copy.deepcopy(quota)}, iso(NOW))
+    return QUERIED_QUOTAS[auth_index]
 
 
 def localized_quota_labels(rows):
@@ -767,9 +847,29 @@ def localized_quota_labels(rows):
     for row in rows:
         key = labels.get(row.get("label", ""))
         if key:
-            row["label"] = row.get("label_prefix", "") + english[key]
+            row["label"] = english[key]
             row["label_message"] = {"message_key": key}
     return rows
+
+
+# Claude's 5-hour window ran out and has reset since a request last reported it.
+REPORTED_WINDOWS = {("auth-demo-claude", "5 小时限额"): quota_row("5 小时限额", 0, -3 * 3600, limit_key="unified")}
+
+# The plugin keeps each auth file's latest quota query. This Plus account was queried yesterday, before either window
+# was used; its 5-hour window has reset since, and one of its manual resets has expired.
+QUERIED_QUOTAS = {
+    "auth-demo-codex-plus": auth_quota_view(next(item for item in AUTH_FILES if item["auth_index"] == "auth-demo-codex-plus"), {
+        "fetched_at": iso(NOW - timedelta(hours=20)),
+        "plan": "Plus",
+        "credit_balance": "0",
+        "rate_limit_reset_credits_available_count": 2,
+        "rate_limit_reset_credits": [{"expires_at": iso(NOW - timedelta(hours=2))}, {"expires_at": iso(NOW + timedelta(days=7))}],
+        "quota": [
+            quota_row("5 小时限额", 100, -15 * 3600, limit_key="codex"),
+            quota_row("周限额", 100, (7 * 24 - 20) * 3600, limit_key="codex", **quota_usage(0, 0)),
+        ],
+    }, iso(NOW - timedelta(hours=20))),
+}
 
 
 def quota_period(start, length, used, tokens, cost_usd, plans=(), end=None, reason="", models=CODEX_MODELS):
@@ -827,13 +927,6 @@ AUTH_FILE_HISTORY = {
             *[quota_period(NOW - timedelta(days=2 + 7 * week), WEEK, 70 + week * 6, 90_402_118 + week * 7_301_224,
                            round(67.31 + week * 5.44, 2), ["Pro 200"], reason="scheduled") for week in range(1, 5)],
         ]},
-        {"label": "5 小时限额", "label_prefix": "GPT-5.3-Codex-Spark ", "periods": [
-            quota_period(NOW - timedelta(days=3, hours=4), FIVE_HOURS, 12, 1_204_877, 0.94, ["Pro 200"], reason="scheduled", models=SPARK_MODELS),
-            quota_period(NOW - timedelta(days=11, hours=8), FIVE_HOURS, 4, 380_105, 0.3, ["Pro 200"], reason="scheduled", models=SPARK_MODELS),
-        ]},
-        {"label": "周限额", "label_prefix": "GPT-5.3-Codex-Spark ", "periods": [
-            quota_period(NOW - timedelta(days=4), WEEK, 12, 1_584_982, 1.24, ["Pro 200"], models=SPARK_MODELS),
-        ]},
     ],
     "auth-demo-claude": [
         {"label": "5 小时限额", "periods": [
@@ -865,7 +958,7 @@ def auth_file_history(query, scope=""):
     return {"from": iso(since), "to": iso(NOW), "usage": credential_usage(rows), "windows": windows}
 
 
-USAGE_DIMENSIONS = {"api_keys": ("scope", ""), "models": ("billing_model", "未知模型"), "sources": ("source", "未知来源")}
+USAGE_DIMENSIONS = {"api_keys": ("scope", ""), "models": ("billing_model", "未知模型"), "credentials": ("credential", "未知凭证")}
 
 
 def usage_models(query, scope=""):
@@ -880,15 +973,17 @@ def usage_models(query, scope=""):
         periods = [*AUTH_FILE_QUOTAS.get(auth_index, {}).get("quota", []),
                    *(period for window in AUTH_FILE_HISTORY.get(auth_index, []) for period in window["periods"])]
         for period in periods:
-            if "usage_query" in period and (period["usage_query"]["from"], period["usage_query"]["to"]) == bounds:
+            window = period.get("usage_query")
+            if (window and (window["from"], window["to"]) == bounds
+                    and all(window.get(key, []) == query.get(key, []) for key in ("include", "exclude"))):
                 return {"models": model_split(period["usage"]["tokens"], period["usage"]["cost_usd"], period["_models"])}
         return {"models": model_usage([entry for entry in filter_event_time(REQUEST_EVENTS, query)
                                        if entry["auth_index"] == auth_index and (not scope or entry["scope"] == scope)])}
     field, unknown = USAGE_DIMENSIONS[query.get("dimension", ["models"])[0]]
     values = set(query.get("value", []))
     rows = analysis_rows(query, scope)
-    if field == "source":
-        rows = [entry for entry in rows if source_filter_token(scope, entry.get(field, "") or unknown) in values]
+    if field == "credential":
+        rows = [entry for entry in rows if credential_filter_token(scope, entry.get(field, "") or unknown) in values]
     else:
         rows = [entry for entry in rows if (entry.get(field, "") or unknown) in values]
     return {"models": model_usage(rows)}
@@ -948,6 +1043,15 @@ def make_key(index):
 
 
 KEYS = [make_key(index) for index in range(1, len(KEY_PROFILES) + 1)]
+for key in KEYS:
+    if key.get("shared_quota"):
+        pool = SHARED_QUOTA_CYCLES.setdefault(key["plan_id"], {})
+        for window_id, cycle in QUOTA_CYCLES.get(key["scope"], {}).items():
+            total = pool.setdefault(window_id, {**cycle, "spent": 0, "used_tokens": 0, "used_requests": 0})
+            for metric in ("spent", "used_tokens", "used_requests"):
+                total[metric] += cycle[metric]
+for key in KEYS:
+    refresh_key_quota(key)
 KEYS[-2]["in_config"] = False
 KEYS[-2]["deleted_at"] = iso(NOW - timedelta(days=2))
 KEYS[-1]["in_config"] = False
@@ -955,9 +1059,15 @@ KEYS[-1]["deleted_at"] = iso(NOW - timedelta(days=1))
 KEYS[-1]["route_bindings"]["route_ids"] = ["economy"]
 LIVE_KEYS = [key for key in KEYS if not key.get("deleted_at")]
 
+OPENAI_LAB = {"id": "openai", "name": "OpenAI"}
+GOOGLE_LAB = {"id": "google", "name": "Google"}
+DEEPSEEK_LAB = {"id": "deepseek", "name": "DeepSeek"}
+MOONSHOT_LAB = {"id": "moonshotai", "name": "Moonshot AI"}
+
 PRICES = [
     {
         "model_id": "gpt-5.6-sol",
+        "lab": OPENAI_LAB,
         "currency": "USD",
         "input_per_1m": 4,
         "output_per_1m": 20,
@@ -972,6 +1082,7 @@ PRICES = [
     },
     {
         "model_id": "gpt-5.5",
+        "lab": OPENAI_LAB,
         "currency": "USD",
         "input_per_1m": 5,
         "output_per_1m": 30,
@@ -986,6 +1097,7 @@ PRICES = [
     },
     {
         "model_id": "gpt-5.6-luna",
+        "lab": OPENAI_LAB,
         "currency": "USD",
         "input_per_1m": 0.2,
         "output_per_1m": 1.2,
@@ -994,6 +1106,7 @@ PRICES = [
     },
     {
         "model_id": "gpt-5.6-terra",
+        "lab": OPENAI_LAB,
         "currency": "USD",
         "input_per_1m": 2,
         "output_per_1m": 12,
@@ -1002,6 +1115,8 @@ PRICES = [
     },
     {
         "model_id": "gpt-image-2",
+        "image_input_per_1m": 8, "image_cache_read_per_1m": 2, "image_output_per_1m": 30,
+        "lab": OPENAI_LAB,
         "currency": "USD",
         "input_per_1m": 5,
         "output_per_1m": 30,
@@ -1009,7 +1124,26 @@ PRICES = [
         "source": "custom",
     },
     {
+        "model_id": "gemini-3-flash",
+        "lab": GOOGLE_LAB,
+        "currency": "USD",
+        "input_per_1m": 0.5,
+        "output_per_1m": 3,
+        "cache_read_per_1m": 0.05,
+        "source": "custom",
+    },
+    {
+        "model_id": "gemini-4-argon",
+        "lab": GOOGLE_LAB,
+        "currency": "USD",
+        "input_per_1m": 2,
+        "output_per_1m": 12,
+        "cache_read_per_1m": 0.2,
+        "source": "custom",
+    },
+    {
         "model_id": "claude/deepseek-v4-pro",
+        "lab": DEEPSEEK_LAB,
         "currency": "CNY",
         "input_per_1m": 3,
         "output_per_1m": 6,
@@ -1018,6 +1152,7 @@ PRICES = [
     },
     {
         "model_id": "claude/deepseek-v4-flash",
+        "lab": DEEPSEEK_LAB,
         "currency": "CNY",
         "input_per_1m": 2,
         "output_per_1m": 3,
@@ -1025,15 +1160,44 @@ PRICES = [
     },
 ]
 
-def make_cost(uncached, cache_read, cache_write, output, rates, tiered=False, long_context=False, multiplier=1, currency="USD"):
+def make_cost(uncached, cache_read, cache_write, output, rates, tiered=False, long_context=False,
+              multiplier=1, currency="USD", *, image_tokens=None, audio_tokens=None, cache_ttl=None):
     input_price, read_price, write_price, output_price = (rate * multiplier for rate in rates)
+    image_input, image_read, image_output = image_tokens or (0, 0, 0)
+    audio_input, audio_read, audio_output = audio_tokens or (0, 0, 0)
+    five, hour = cache_ttl or (0, 0)
+    image_input_price, image_read_price, image_output_price = (rate * multiplier for rate in (8, 2, 30))
+    audio_input_price, audio_read_price, audio_output_price = (rate * multiplier for rate in (40, 10, 80))
     parts = {
-        "uncached_input": uncached * input_price / 1_000_000,
-        "cache_read": cache_read * read_price / 1_000_000,
-        "cache_write": cache_write * write_price / 1_000_000,
-        "output": output * output_price / 1_000_000,
+        "uncached_input": ((uncached - image_input - audio_input) * input_price + image_input * image_input_price + audio_input * audio_input_price) / 1_000_000,
+        "cache_read": ((cache_read - image_read - audio_read) * read_price + image_read * image_read_price + audio_read * audio_read_price) / 1_000_000,
+        "cache_write": ((cache_write - hour) * write_price + hour * write_price * 1.6) / 1_000_000,
+        "output": ((output - image_output - audio_output) * output_price + image_output * image_output_price + audio_output * audio_output_price) / 1_000_000,
     }
+    details = {}
+    for reported, items in (
+        (image_tokens, (
+            ("image_input", image_input, image_input_price),
+            ("image_cache_read", image_read, image_read_price),
+            ("image_output", image_output, image_output_price),
+        )),
+        (audio_tokens, (
+            ("audio_input", audio_input, audio_input_price),
+            ("audio_cache_read", audio_read, audio_read_price),
+            ("audio_output", audio_output, audio_output_price),
+        )),
+    ):
+        if reported is not None:
+            for name, count, rate in items:
+                details[name + "_tokens"] = count
+                details[name] = count * rate / 1_000_000
+                details["applied_" + name + "_per_1m"] = rate
+    if cache_ttl is not None:
+        details.update(cache_write_5m_tokens=five, cache_write_1h_tokens=hour,
+                       cache_write_1h=hour * write_price * 1.6 / 1_000_000,
+                       applied_cache_write_1h_per_1m=write_price * 1.6)
     return {
+        **details,
         **parts,
         "multiplier": multiplier,
         "currency": currency,
@@ -1054,7 +1218,7 @@ def make_cost(uncached, cache_read, cache_write, output, rates, tiered=False, lo
 
 def event_sample(
     key_index,
-    source,
+    credential,
     provider,
     model,
     executor,
@@ -1068,12 +1232,16 @@ def event_sample(
     *,
     billing_model="",
     response_model="",
+    effective_tier=None,
     response_tier="",
     long_context=False,
     failed=False,
     multiplier=1,
     auth_index="",
     currency="USD",
+    image_tokens=None,
+    audio_tokens=None,
+    cache_ttl=None,
 ):
     uncached, cache_read, cache_write, output = tokens
     if failed:
@@ -1081,11 +1249,12 @@ def event_sample(
     return {
         "key_index": key_index,
         "auth_index": auth_index,
-        "source": source,
+        "credential": credential,
         "provider": provider,
         "executor_type": executor,
         "reasoning_effort": effort,
         "service_tier": tier,
+        **({} if effective_tier is None else {"effective_service_tier": effective_tier}),
         "response_service_tier": response_tier,
         "upstream_model": model,
         "response_model": response_model,
@@ -1105,6 +1274,9 @@ def event_sample(
             long_context,
             multiplier if not failed else 1,
             currency,
+            image_tokens=image_tokens,
+            audio_tokens=audio_tokens,
+            cache_ttl=cache_ttl,
         ),
         "reasoning_tokens": 0 if failed else reasoning_tokens,
     }
@@ -1113,10 +1285,16 @@ def event_sample(
 # Numeric usage and timing values are sampled from a real export. All identities
 # below are synthetic and intentionally unrelated to the source records.
 SUCCESS_EVENT_SAMPLES = [
-    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-5.6-sol", "CodexExecutor", "high", "priority", 11513, 8209, 266, (712, 91648, 4096, 425), (4, 0.4, 5, 20), multiplier=2.5, response_tier="priority", auth_index="auth-demo-codex-plus"),
+    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 43679, 43476, 0, (100, 40, 0, 1200), (5, 1.25, 5, 30), image_tokens=(50, 10, 1056), audio_tokens=(20, 15, 100), auth_index="auth-demo-codex-plus"),
+    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 3000, 2000, 0, (80, 40, 0, 50), (5, 1.25, 5, 30), image_tokens=(40, 30, 50), auth_index="auth-demo-codex-plus"),
+    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 3000, 2000, 0, (80, 0, 0, 50), (5, 1.25, 5, 30), image_tokens=(0, 0, 50), auth_index="auth-demo-codex-plus"),
+    event_sample(0, "claude · platform@example.com", "claude", "claude-sonnet-5-5", "ClaudeExecutor", "", "auto", 2000, 500, 0, (80, 32, 16, 8), (3, .3, 3.75, 15), cache_ttl=(16, 0), auth_index="auth-demo-claude"),
+    event_sample(0, "claude · platform@example.com", "claude", "claude-sonnet-5-5", "ClaudeExecutor", "", "auto", 2000, 500, 0, (80, 32, 16, 8), (3, .3, 3.75, 15), cache_ttl=(0, 16), auth_index="auth-demo-claude"),
+    event_sample(0, "claude · platform@example.com", "claude", "claude-sonnet-5-5", "ClaudeExecutor", "", "auto", 2000, 500, 0, (80, 32, 16, 8), (3, .3, 3.75, 15), cache_ttl=(6, 10), auth_index="auth-demo-claude"),
+    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-5.6-sol", "CodexExecutor", "high", "priority", 11513, 8209, 266, (712, 91648, 4096, 425), (4, 0.4, 5, 20), multiplier=2.5, effective_tier="priority", response_tier="priority", auth_index="auth-demo-codex-plus"),
     event_sample(5, "codex · dev-team@example.com", "codex", "codex-auto-review", "CodexWebsocketsExecutor", "low", "auto", 2516, 1431, 10, (1030, 49920, 0, 75), (0.2, 0.02, 0.25, 1.2), response_model="gpt-5.6-luna", response_tier="default", auth_index="auth-demo-codex-plus"),
     event_sample(1, "codex · dev-team@example.com", "codex", "gpt-5.5", "CodexWebsocketsExecutor", "medium", "auto", 2417, 1103, 0, (1194, 95616, 0, 73), (5, 0.5, 5, 30), auth_index="auth-demo-codex-plus"),
-    event_sample(1, "codex · dev-team@example.com", "codex", "gpt-5.6-sol", "CodexWebsocketsExecutor", "high", "auto", 5306, 2121, 21, (798, 169984, 0, 201), (4, 0.4, 5, 20), auth_index="auth-demo-codex-plus"),
+    event_sample(1, "codex · dev-team@example.com", "codex", "gpt-5.6-sol", "CodexWebsocketsExecutor", "high", "auto", 5306, 2121, 21, (798, 169984, 0, 201), (4, 0.4, 5, 20), multiplier=2.5, effective_tier="priority", response_tier="default", auth_index="auth-demo-codex-plus"),
     event_sample(2, "claude · platform@example.com", "claude", "deepseek-v4-pro", "ClaudeExecutor", "high", "auto", 10061, 637, 0, (38049, 0, 0, 474), (3, 0.025, 3, 6), billing_model="claude/deepseek-v4-pro", response_model="deepseek-v4-pro", auth_index="auth-demo-claude", currency="CNY"),
     event_sample(7, "Codex Relay · sk-proxy…7f3a", "codex", "gpt-5.5", "CodexWebsocketsExecutor", "high", "auto", 7288, 4130, 188, (8502, 45440, 0, 309), (5, 0.5, 5, 30), auth_index="ai-demo-codex-relay"),
     event_sample(6, "codex · dev-team@example.com", "codex", "gpt-5.6-terra", "CodexWebsocketsExecutor", "medium", "auto", 10120, 3379, 81, (1300, 69376, 0, 477), (2, 0.2, 2.5, 12), auth_index="auth-demo-codex-plus"),
@@ -1138,7 +1316,25 @@ UNASSIGNED_EVENT_SAMPLES = [
     event_sample(None, "codex · dev-team@example.com", "codex", "gpt-5.5", "CodexWebsocketsExecutor", "medium", "auto", 1810, 0, 0, (0, 0, 0, 0), (5, 0.5, 5, 30), failed=True, auth_index="auth-demo-codex-plus"),
 ]
 
-EVENT_SAMPLES = SUCCESS_EVENT_SAMPLES * 2 + FAILURE_EVENT_SAMPLES + UNASSIGNED_EVENT_SAMPLES
+ANTIGRAVITY_EVENT_SAMPLES = [
+    event_sample(2, "antigravity · ai-lab@example.com", "antigravity", "gemini-3-flash", "AntigravityExecutor", "", "auto", 3920, 1210, 0, (1204, 18432, 0, 310), (0.5, 0.05, 0.5, 3), auth_index="auth-demo-antigravity"),
+    event_sample(4, "antigravity · ai-lab@example.com", "antigravity", "gemini-4-argon", "AntigravityExecutor", "high", "auto", 8410, 2930, 120, (2048, 12288, 0, 640), (2, 0.2, 2, 12), auth_index="auth-demo-antigravity"),
+]
+
+NON_GENERATING_EVENT_SAMPLES = [
+    {
+        **event_sample(0, "codex · dev-team@example.com", "codex", "gpt-5.6-sol", "CodexWebsocketsExecutor", "high", "auto", 640, 0, 0, (2048, 0, 0, 0), (4, 0.4, 5, 20), auth_index="auth-demo-codex-plus"),
+        "at": iso(NOW - timedelta(minutes=5)),
+        "endpoint": "/v1/responses", "transport": "websocket", "stream": True,
+        "execution": {"generate": False},
+    },
+]
+
+# ERRORS address events by position; add new samples at the end.
+EVENT_SAMPLES = SUCCESS_EVENT_SAMPLES * 2 + FAILURE_EVENT_SAMPLES + UNASSIGNED_EVENT_SAMPLES + ANTIGRAVITY_EVENT_SAMPLES + NON_GENERATING_EVENT_SAMPLES
+
+# Execution fields that only the administrator's event list reports.
+ADMIN_EXECUTION_FIELDS = {"generate", "selection_id", "measurements"}
 
 
 def make_request_events():
@@ -1164,14 +1360,26 @@ def make_request_events():
         },
         {"endpoint": "/v1/responses", "transport": "http"},
     ]
+    # The empty variant stands for events recorded before CPA reported these fields.
+    execution_variants = [
+        {"generate": True, "measurements": [
+            {"name": "demo:credits", "value": 0.25, "unit": "credits"}, {"name": "demo:seconds", "value": 0, "unit": "s"}]},
+        {"generate": True},
+        {"generate": True, "measurements": [{"name": "demo:credit-adjustment", "value": -1.5, "unit": "credits"}]},
+        {},
+    ]
     for index, sample in enumerate(EVENT_SAMPLES):
         key = {"scope": "", "preview": "", "label": ""} if sample["key_index"] is None else KEYS[sample["key_index"]]
+        execution = {**execution_variants[index % len(execution_variants)], **sample.get("execution", {})}
+        if execution:
+            execution["selection_id"] = f"00000000-0000-4000-8000-{index + 1:012d}"
         entries.append({
             "id": str(index + 1),
             "at": iso(NOW - timedelta(hours=index * 22, minutes=(index % 4) * 11)),
             "scope": key["scope"],
             "preview": key["preview"],
             "label": key["label"],
+            **request_variants[index % len(request_variants)],
             **{name: value for name, value in sample.items() if name != "key_index"},
             "execution": {
                 "request_id": f"dummy-execution-{index + 1}",
@@ -1180,20 +1388,54 @@ def make_request_events():
                 "parent_session_id": session_id if index % 2 else "",
                 "access_provider": "config-inline",
                 "is_native_key": True,
+                **execution,
             },
-            **request_variants[index % len(request_variants)],
         })
     return entries
 
 
 REQUEST_EVENTS = make_request_events()
 
-def source_filter_token(scope, source):
-    payload = "filter:v1\0source\0" + scope + "\0" + source
+def credential_filter_token(scope, credential):
+    payload = "filter:v1\0credential\0" + scope + "\0" + credential
     return hashlib.sha256(payload.encode()).hexdigest()
 
-def source_filter_options(scope, sources):
-    return [{"value": source_filter_token(scope, source), "label": source} for source in sources]
+def credential_filter_options(scope, credentials):
+    return [{"value": credential_filter_token(scope, credential), "label": credential} for credential in credentials]
+
+# Each filter's counts cover the rows matching every other selection.
+def count_event_filters(filter_options, rows, query, scope="", errors=False):
+    selected = {
+        "key": selected_scope(query, scope),
+        "model": query.get("model", [""])[0] or None,
+        "credential": query.get("credential", [""])[0] or None,
+        "provider": query.get("provider", [""])[0] or None,
+        "executor": query.get("executor", [""])[0] or None,
+    }
+    if errors:
+        selected["status_code"] = query.get("status_code", [""])[0] or None
+        selected["error_type"] = "" if query.get("error_type_empty", [""])[0] == "true" else query.get("error_type", [""])[0] or None
+    else:
+        selected["failed"] = query.get("failed", [""])[0] or None
+    counts = {field: {} for field in ("key", "model", "credential")}
+    for entry in rows:
+        values = {
+            "key": entry.get("scope", ""),
+            "model": entry.get("billing_model") or entry.get("upstream_model", ""),
+            "credential": credential_filter_token(scope, entry.get("credential", "")),
+            "provider": entry.get("provider", ""), "executor": entry.get("executor_type", ""),
+            "failed": str(bool(entry.get("failed"))).lower(),
+            "error_type": entry.get("error_type", ""), "status_code": str(entry.get("status_code", 0)),
+        }
+        for field in counts:
+            if all(value is None or other == field or values[other] == value for other, value in selected.items()):
+                counts[field][values[field]] = counts[field].get(values[field], 0) + 1
+    filter_options["model_counts"] = counts["model"]
+    if not scope:
+        filter_options["key_counts"] = counts["key"]
+    for option in filter_options["credential_options"]:
+        option["count"] = counts["credential"].get(option["value"], 0)
+
 
 # None selects every key; an empty scope selects unassigned events.
 def selected_scope(query, scope):
@@ -1210,7 +1452,7 @@ def request_event_view(query, scope=""):
     snapshot = event_snapshot(query)
     selected_key = selected_scope(query, scope)
     selected_model = query.get("model", [""])[0]
-    selected_source = query.get("source", [""])[0]
+    selected_credential = query.get("credential", [""])[0]
     selected_provider = query.get("provider", [""])[0]
     selected_executor = query.get("executor", [""])[0]
     selected_failed = query.get("failed", [""])[0]
@@ -1219,17 +1461,17 @@ def request_event_view(query, scope=""):
     time_matched = filter_event_time([entry for entry in REQUEST_EVENTS
                                      if int(entry["id"]) <= snapshot and (not scope or entry["scope"] == scope)], query)
     time_matched.sort(key=lambda entry: (entry["at"], int(entry["id"])), reverse=True)
-    source_values = sorted({entry.get("source", "") for entry in time_matched} - {""}, key=str.lower)
+    credential_values = sorted({entry.get("credential", "") for entry in time_matched} - {""}, key=str.lower)
     filter_options = {
         "models": sorted({entry.get("billing_model") or entry.get("upstream_model", "")
                           for entry in time_matched} - {""}, key=str.lower),
-        "source_options": source_filter_options(scope, source_values),
+        "credential_options": credential_filter_options(scope, credential_values),
         "providers": sorted({entry.get("provider", "") for entry in time_matched} - {""}, key=str.lower),
         "executors": sorted({entry.get("executor_type", "") for entry in time_matched} - {""}, key=str.lower),
     }
-    if selected_source:
-        selected_source = next((source for source in source_values
-                                if source_filter_token(scope, source) == selected_source), "\0")
+    if selected_credential:
+        selected_credential = next((credential for credential in credential_values
+                                if credential_filter_token(scope, credential) == selected_credential), "\0")
     counts = {"all": 0, "normal": 0, "failed": 0}
     matched = []
     for entry in time_matched:
@@ -1237,7 +1479,7 @@ def request_event_view(query, scope=""):
             continue
         if selected_model and (entry.get("billing_model") or entry.get("upstream_model")) != selected_model:
             continue
-        if selected_source and entry.get("source") != selected_source:
+        if selected_credential and entry.get("credential") != selected_credential:
             continue
         if selected_provider and entry.get("provider") != selected_provider:
             continue
@@ -1253,8 +1495,11 @@ def request_event_view(query, scope=""):
     if scope:
         page = [{key: value for key, value in entry.items()
                  if key not in {"scope", "auth_index", "preview", "label"}} for entry in page]
+        for entry in page:
+            entry["execution"] = {key: value for key, value in entry["execution"].items() if key not in ADMIN_EXECUTION_FIELDS}
     result = {"entries": page, "total": len(matched), "snapshot_id": str(snapshot), "status_counts": counts}
     if offset == 0:
+        count_event_filters(filter_options, time_matched, query, scope)
         result["filter_options"] = filter_options
     return result
 
@@ -1294,7 +1539,7 @@ def account_routing_view(index):
         "credentials": [credential_view(item) for item in CREDENTIALS if item["ref"] in refs or (item["source"], item["provider"]) in providers],
         "denied_credentials": [credential_view(item) for item in CREDENTIALS if item["ref"] in denied_refs] +
             [{"source": source, "provider": provider, "provider_wide": True, "denied": True} for source, provider in sorted(denied_providers)],
-        "catalog_filtered": True, "warnings": [],
+        "warnings": [],
     }
 
 
@@ -1358,7 +1603,7 @@ def request_error(event_index, message, status=0, error_type="", code="", transp
         "scope": event["scope"],
         "preview": event["preview"],
         "label": event["label"],
-        "source": event["source"],
+        "credential": event["credential"],
         "provider": event["provider"],
         "executor_type": event["executor_type"],
         "upstream_model": event["upstream_model"],
@@ -1436,7 +1681,7 @@ PLUGIN_LOGS = [
 
 def seed_paginated_history():
     """Provide multiple real pages of synthetic history in the default preview."""
-    event_samples = list(REQUEST_EVENTS)
+    event_samples = sorted(REQUEST_EVENTS, key=lambda entry: entry["at"], reverse=True)
     error_samples = {entry["id"]: entry for entry in ERRORS}
     log_samples = list(PLUGIN_LOGS)
     REQUEST_EVENTS.clear()
@@ -1453,7 +1698,19 @@ def seed_paginated_history():
                 "latency_ms": round(sample["latency_ms"] * load),
                 "ttft_ms": round(sample["ttft_ms"] * load),
             }
-            REQUEST_EVENTS.append({**sample, **identity})
+            entry = {**sample, **identity}
+            if sample["provider"] in {"codex", "claude"} and index % 4 != 3:
+                at = NOW - timedelta(minutes=sequence)
+                entry["quota_five_hour"] = {
+                    "remaining_percent": [80, 0, 100][index % 3],
+                    "reset_at": iso(at + timedelta(hours=5)),
+                }
+                if index % 4 != 2:
+                    entry["quota_weekly"] = {
+                        "remaining_percent": 65.4,
+                        "reset_at": iso(at + timedelta(days=3, hours=2)),
+                    }
+            REQUEST_EVENTS.append(entry)
             if sample["id"] in error_samples:
                 ERRORS.append({**error_samples[sample["id"]], **identity})
         for index, sample in enumerate(log_samples):
@@ -1473,16 +1730,16 @@ def error_view(query, scope=""):
     selected = {
         "api_key": selected_scope(query, scope),
         "model": query.get("model", [""])[0],
-        "source": query.get("source", [""])[0],
+        "credential": query.get("credential", [""])[0],
         "provider": query.get("provider", [""])[0],
         "executor": query.get("executor", [""])[0],
         "status_code": query.get("status_code", [""])[0],
         "error_type": query.get("error_type", [""])[0],
     }
-    source_values = sorted({entry["source"] for entry in rows})
-    if selected["source"]:
-        selected["source"] = next((source for source in source_values
-                                   if source_filter_token(scope, source) == selected["source"]), "\0")
+    credential_values = sorted({entry["credential"] for entry in rows})
+    if selected["credential"]:
+        selected["credential"] = next((credential for credential in credential_values
+                                   if credential_filter_token(scope, credential) == selected["credential"]), "\0")
     filtered = []
     counts = {}
     empty_type = query.get("error_type_empty", [""])[0] == "true"
@@ -1491,7 +1748,7 @@ def error_view(query, scope=""):
             continue
         if selected["model"] and entry["billing_model"] != selected["model"]:
             continue
-        if selected["source"] and entry["source"] != selected["source"]:
+        if selected["credential"] and entry["credential"] != selected["credential"]:
             continue
         if selected["provider"] and entry["provider"] != selected["provider"]:
             continue
@@ -1517,12 +1774,13 @@ def error_view(query, scope=""):
     if offset == 0:
         result["filter_options"] = {
             "models": sorted({entry["billing_model"] for entry in rows}),
-            "source_options": source_filter_options(scope, source_values),
+            "credential_options": credential_filter_options(scope, credential_values),
             "providers": sorted({entry["provider"] for entry in rows}),
             "executors": sorted({entry["executor_type"] for entry in rows}),
             "status_codes": sorted({entry["status_code"] for entry in rows if entry["status_code"]}),
             "error_types": sorted({entry["error_type"] for entry in rows if entry["error_type"]}),
         }
+        count_event_filters(result["filter_options"], rows, query, scope, errors=True)
     return result
 
 
@@ -1532,24 +1790,35 @@ def analysis_rows(query, scope):
     return rows if selected is None else [entry for entry in rows if entry["scope"] == selected]
 
 
-# Hourly ranges start at "from"; longer ranges use browser-local days.
+def query_range(query):
+    return tuple(datetime.fromisoformat(query.get(name, [iso(fallback)])[0].replace("Z", "+00:00"))
+                 for name, fallback in (("from", NOW - timedelta(days=30)), ("to", NOW)))
+
+
+# Usage hours follow the browser's wall clock, starting on the local hour before "from".
 def trend_starts(query):
-    from_time = datetime.fromisoformat(
-        query.get("from", [iso(NOW - timedelta(days=30))])[0].replace("Z", "+00:00")
-    )
-    to_time = datetime.fromisoformat(
-        query.get("to", [iso(NOW)])[0].replace("Z", "+00:00")
-    )
-    bucket_size = timedelta(hours=1)
-    cursor = from_time
+    from_time, to_time = query_range(query)
+    local_from = from_time.astimezone(ZoneInfo(query.get("timezone", ["UTC"])[0]))
+    cursor = local_from.replace(minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    starts = []
+    while cursor < to_time:
+        starts.append(cursor)
+        cursor += timedelta(hours=1)
+    return starts
+
+
+# Speed ranges over a day use browser-local days; shorter ones use hours from "from".
+def speed_trend_starts(query):
+    from_time, to_time = query_range(query)
+    step, cursor = timedelta(hours=1), from_time
     if to_time - from_time > timedelta(days=1):
-        bucket_size = timedelta(days=1)
+        step = timedelta(days=1)
         local_from = from_time.astimezone(ZoneInfo(query.get("timezone", ["UTC"])[0]))
         cursor = local_from.replace(hour=0, minute=0, second=0, microsecond=0)
     starts = []
     while cursor < to_time:
         starts.append(cursor)
-        cursor += bucket_size
+        cursor += step
     return starts
 
 
@@ -1575,8 +1844,8 @@ def analysis_view(query, scope=""):
                                             "cost_usd": 0})
             if field == "scope":
                 item["preview"] = entry.get("preview", "")
-            if field == "source":
-                item["filter"] = source_filter_token(scope, key)
+            if field == "credential":
+                item["filter"] = credential_filter_token(scope, key)
             cost = entry.get("cost", {})
             input_tokens = sum(cost.get(name, 0) for name in (
                 "uncached_input_tokens", "cache_read_tokens", "cache_write_tokens"))
@@ -1642,20 +1911,19 @@ def analysis_view(query, scope=""):
         item["total_cost"] += usd_amount(entry_cost.get("total", 0), entry_cost.get("currency"))
 
     def trend(value):
-        return [{"time": iso(item["time"]), "value": value(item)} for item in buckets]
+        return [value(item) for item in buckets]
 
     def total_input(item):
         return item["input_tokens"] + item["cache_read_tokens"] + item["cache_write_tokens"]
 
     trends = {
+        "start": iso(starts[0]) if starts else query.get("from", [iso(NOW)])[0],
         "requests": trend(lambda item: item["requests"]),
         "total_tokens": trend(lambda item: total_input(item) + item["output_tokens"]),
         "input_tokens": trend(lambda item: item["input_tokens"]),
         "output_tokens": trend(lambda item: item["output_tokens"]),
         "cache_read_tokens": trend(lambda item: item["cache_read_tokens"]),
         "cache_write_tokens": trend(lambda item: item["cache_write_tokens"]),
-        "cache_rate": trend(lambda item: item["cache_read_tokens"] * 100 / total_input(item)
-                            if total_input(item) else 0),
         "total_cost": trend(lambda item: item["total_cost"]),
     }
 
@@ -1677,7 +1945,7 @@ def analysis_view(query, scope=""):
         "usage_distribution": {
             "api_keys": [] if scope or selected is not None else distribution("scope", "label", unknown=""),
             "models": distribution("billing_model", unknown="未知模型"),
-            "sources": distribution("source", unknown="未知来源"),
+            "credentials": distribution("credential", unknown="未知凭证"),
         },
     }
 
@@ -1703,7 +1971,7 @@ def analysis_speed_view(query, scope=""):
     rows = [entry for entry in analysis_rows(query, scope)
             if entry["billing_model"] == model and not entry["failed"] and entry["accounting_quality"] == "complete"
             and entry["cost"]["billed_output_tokens"] > 0 and entry["latency_ms"] > 0]
-    starts = trend_starts(query)
+    starts = speed_trend_starts(query)
     buckets = [[] for _ in starts]
     total = []
     for entry in rows:
@@ -1722,7 +1990,7 @@ for price in PRICES:
     price["in_models"] = True
 PRICES.extend([
     {
-        "model_id": "demo-reference", "source": "reference", "currency": "USD",
+        "model_id": "demo-reference", "lab": MOONSHOT_LAB, "source": "reference", "currency": "USD",
         "input_per_1m": 1.5, "output_per_1m": 3, "in_models": True,
     },
     {
@@ -1736,6 +2004,18 @@ PRICES.extend([
     {
         "model_id": "demo-retired-custom", "source": "custom", "currency": "CNY",
         "input_per_1m": 1, "output_per_1m": 2, "in_models": False,
+    },
+    {
+        "model_id": "gpt-image-2.5", "image_input_per_1m": 8, "image_cache_read_per_1m": 2, "image_output_per_1m": 30, "lab": OPENAI_LAB, "source": "builtin", "currency": "USD",
+        "input_per_1m": 5, "output_per_1m": 30, "cache_read_per_1m": 1.25, "in_models": True,
+    },
+    {
+        "model_id": "gpt-audio-2", "audio_input_per_1m": 40, "audio_cache_read_per_1m": 10, "audio_output_per_1m": 80, "lab": OPENAI_LAB, "source": "custom", "currency": "USD",
+        "input_per_1m": 2.5, "output_per_1m": 10, "cache_read_per_1m": 1.25, "in_models": True,
+    },
+    {
+        "model_id": "demo-audio-reference", "audio_input_per_1m": 1, "audio_output_per_1m": 12, "lab": GOOGLE_LAB, "source": "reference", "currency": "USD",
+        "input_per_1m": 0.5, "output_per_1m": 3, "cache_read_per_1m": 0.05, "in_models": True,
     },
 ])
 REFERENCE_PRICES = {
@@ -1787,7 +2067,7 @@ def payload_for(path, query):
         refresh_route_counts()
         return {"keys": key_rows()}
     if path == f"{API_BASE}/plans":
-        return {"plans": PLANS}
+        return {"plans": plan_views()}
     if path == f"{API_BASE}/routes":
         refresh_route_counts()
         return {"routes": route_rows()}
@@ -1825,11 +2105,16 @@ def payload_for(path, query):
                    and (not before or entry["id"] < before)]
         return {"entries": entries[:limit], "level_counts": counts,
                 "next_before_id": entries[limit - 1]["id"] if len(entries) > limit else 0}
-    if path == "/v0/management/auth-files":
-        return {"files": [{field: item[field] for field in ("auth_index", "weight", "id_token") if field in item}
-                          for item in AUTH_FILES]}
+    if path in ("/v0/management/auth-files", "/v8/management/credentials"):
+        fields = ("auth_index", "id_token", "weight", *(V8_CREDENTIAL_FIELDS if path.startswith("/v8/") else ()))
+        return {"files": [{field: item[field] for field in fields if field in item} for item in AUTH_FILES]}
     if path == f"{API_BASE}/auth-files":
-        return {"files": auth_file_views(AUTH_FILES, query)}
+        files = auth_file_views(AUTH_FILES, query)
+        if query.get("include_weight") == ["false"]:
+            for view in files:
+                del view["weight"]
+                view["weight_editable"] = True
+        return {"files": files}
     if path == f"{API_BASE}/auth-files/quota":
         return auth_file_quota(query)
     if path == f"{API_BASE}/auth-files/history":
@@ -1838,22 +2123,23 @@ def payload_for(path, query):
         return usage_models(query)
     if path == f"{API_BASE}/ai-providers":
         return {"providers": configured_provider_views(query)}
+    if path == f"{API_BASE}/credentials/test-model":
+        auth_index = query.get("auth_index", [""])[0]
+        return {"model": CREDENTIAL_TEST_MODELS.get(auth_index, ""), "models": served_models(auth_index)}
     if path.startswith("/v0/management/") and path.removeprefix("/v0/management/") in AI_PROVIDER_LISTS:
         field = path.removeprefix("/v0/management/")
-        return {field: AI_PROVIDER_LISTS[field]}
-    if path == "/v8/management/config/api-keys":
-        return ai_provider_groups()
+        return {field: ai_provider_list(AI_PROVIDER_LISTS[field])}
+    if path == CONFIG_API_KEYS:
+        return dict(AI_PROVIDER_GROUPS)
     if path == f"{API_BASE}/prices/reference":
         term = query.get("q", [""])[0].lower()
         return {"prices": [
             {**price, "provider_id": "demo", "model_id": model, "is_canonical": True}
             for model, price in REFERENCE_PRICES.items() if term in model.lower()
         ]}
-    if path in {"/v0/management/config", "/v0/management/api-keys"}:
-        config = {"api-keys": [f"sk-demo-{index:04d}" for index in range(1, len(LIVE_KEYS) + 1)]}
-        if path == "/v0/management/config":
-            config.update(without_auth_indexes(AI_PROVIDER_LISTS))
-        return config
+    if path in ("/v0/management/api-keys", "/v8/management/config/access/api-keys"):
+        keys = [f"sk-demo-{index:04d}" for index in range(1, len(LIVE_KEYS) + 1)]
+        return {"api-keys": keys} if path.startswith("/v0/") else keys
     if path == "/v1/models":
         return {"data": [{"id": row["model_id"]} for row in PRICES if row.get("in_models")] + [
             {"id": "codex/deepseek-v4-flash-vision-exp"},
@@ -1867,7 +2153,7 @@ class Handler(BaseHTTPRequestHandler):
     allow_api_key_quota_reset = False
 
     def send_response(self, code, message=None):
-        time.sleep(random.uniform(0.4, 0.6))
+        time.sleep(random.uniform(0.05, 0.15))
         super().send_response(code, message)
 
     def send_html(self, body):
@@ -1879,15 +2165,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def send_json(self, status, payload):
+    def refuse_unproxied(self, path):
+        """Answers 404 to v8 routes under CPAMP, which forwards only v0."""
+        refused = self.host_mode == "cpamp" and path.startswith("/v8/")
+        if refused:
+            self.send_json(404, {"error": {"message": "dummy backend: route not found"}})
+        return refused
+
+    def send_json(self, status, payload, etag=""):
         if 200 <= status < 300 and getattr(self, "mutation_view", None) is not None:
             path = urlparse(self.path).path
             view = {}
-            if path in {f"{API_BASE}/plans", f"{API_BASE}/routes"} or path.startswith(f"{API_BASE}/keys/"):
+            if path in {f"{API_BASE}/plans", f"{API_BASE}/plans/reset", f"{API_BASE}/routes"} or path.startswith(f"{API_BASE}/keys/"):
                 refresh_route_counts()
                 view["keys"] = key_rows()
-                if path == f"{API_BASE}/plans":
-                    view["plans"] = PLANS
+                if path in {f"{API_BASE}/plans", f"{API_BASE}/plans/reset", f"{API_BASE}/keys/reset"}:
+                    view["plans"] = plan_views()
                 if path in {f"{API_BASE}/routes", f"{API_BASE}/keys/routes"}:
                     view["routes"] = route_rows()
             elif path in {f"{API_BASE}/prices", f"{API_BASE}/prices/reference/refresh"}:
@@ -1900,12 +2193,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         self.mutation_view = None
         parsed = urlparse(self.path)
+        if self.refuse_unproxied(parsed.path):
+            return
         # Repeated parameters may be empty, as distribution rows name the unassigned key.
         query = parse_qs(parsed.query, keep_blank_values=True)
         if parsed.path == "/favicon.ico":
@@ -1975,7 +2272,7 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path.endswith("/subscription"):
                 key = LIVE_KEYS[index]
                 refresh_key_quota(key)
-                self.send_json(200, {"subscription": {"name": key["plan_name"], "unlimited": key["unlimited"], "blocked": key["blocked"], "windows": key["windows"], "retry_at": key.get("retry_at")}, "concurrency": {"limit": key["concurrency_limit"], "current": key["current_concurrency"]}})
+                self.send_json(200, {"subscription": {"shared_quota": key["shared_quota"], "name": key["plan_name"], "unlimited": key["unlimited"], "blocked": key["blocked"], "windows": key["windows"], "retry_at": key.get("retry_at")}, "concurrency": {"limit": key["concurrency_limit"], "current": key["current_concurrency"]}})
             elif parsed.path.endswith("/routing"):
                 self.send_json(200, account_routing_view(index))
             elif parsed.path.endswith("/currency"):
@@ -2029,7 +2326,7 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             self.send_json(404, {"error": {"message": "dummy backend: route not found"}})
             return
-        self.send_json(200, payload)
+        self.send_json(200, payload, strong_etag(payload) if parsed.path == CONFIG_API_KEYS else "")
 
     def do_POST(self):
         self.handle_mutation()
@@ -2045,7 +2342,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": {"message": "Auth file does not exist"}})
         elif auth_file["category"] not in {"codex", "claude"} or auth_file.get("disabled"):
             self.send_json(422, {"error": {"message": "This auth file cannot reset quotas"}})
-        elif query.get("auth_revision") != [auth_file["cache_revision"]] or query.get("auth_name") != [auth_file["name"]]:
+        elif query.get("auth_revision") != [auth_file["revision"]] or query.get("auth_name") != [auth_file["name"]]:
             self.send_json(409, {"error": {"message": "Auth file changed; refresh the auth file list and try again"}})
         elif quota.get("rate_limit_reset_credits_available_count", 0) <= 0:
             self.send_json(502, {"error": {"message": "No reset credits available"}})
@@ -2075,16 +2372,19 @@ class Handler(BaseHTTPRequestHandler):
         request_body = b""
         if length:
             request_body = self.rfile.read(length)
+        if self.refuse_unproxied(parsed.path):
+            return
         if parse_qs(parsed.query).get("view") == ["1"]:
             self.mutation_view = json.loads(request_body or b"{}")
             request_body = json.dumps(self.mutation_view.get("data") or {}).encode()
         route = self.command, parsed.path
         if route == ("POST", f"{API_BASE}/auth-files/quota/reset"):
             self.reset_auth_quota(parsed, AUTH_FILES)
-        elif route == ("POST", "/v0/management/api-call"):
+        elif route in {("POST", "/v0/management/api-call"), ("POST", "/v8/management/requests/api-call")}:
             body = json.loads(request_body or b"{}")
-            credential = next((item for item in ai_provider_credentials() if item["auth-index"] == body.get("auth_index")), None)
-            if credential is None:
+            loaded = {entry["auth_index"] for groups in AI_PROVIDER_GROUPS.values()
+                      for _, entry in ai_provider_credentials(groups) if "auth_index" in entry}
+            if body.get("auth_index") not in loaded:
                 self.send_json(400, {"error": "auth credential not found for auth_index"})
                 return
             if body.get("header", {}).get("Authorization") != "Bearer $TOKEN$":
@@ -2093,28 +2393,46 @@ class Handler(BaseHTTPRequestHandler):
             status, upstream = AI_BALANCE_RESPONSES.get(body.get("url"), (404, {"error": {"message": "Not Found"}}))
             self.send_json(200, {"status_code": status, "header": {"Content-Type": ["application/json"]}, "body": json.dumps(upstream)})
         elif self.command == "PATCH" and parsed.path.removeprefix("/v0/management/") in AI_PROVIDER_LISTS:
-            field = parsed.path.removeprefix("/v0/management/")
+            kind = AI_PROVIDER_LISTS[parsed.path.removeprefix("/v0/management/")]
+            compatible = kind == "openai-compatibility"
             body = json.loads(request_body or b"{}")
-            entries = AI_PROVIDER_LISTS[field]
+            groups = AI_PROVIDER_GROUPS[kind]
+            entries = groups if compatible else [key for group in groups for key in group["keys"]]
             index = body.get("index")
             value = body.get("value")
             if not isinstance(index, int) or not 0 <= index < len(entries) or not isinstance(value, dict):
                 self.send_json(400, {"error": "invalid provider patch"})
                 return
-            allowed = {"disabled", "priority", "api-key-entries"} if field == "openai-compatibility" else {"excluded-models", "priority", "weight"}
+            allowed = {"disabled", "priority", "api-key-entries"} if compatible else {"excluded-models", "priority", "weight"}
             if not value or not set(value) <= allowed:
                 self.send_json(400, {"error": "dummy backend: unsupported provider patch"})
                 return
             if "api-key-entries" in value:
-                previous = {(item.get("api-key"), item.get("proxy-url")): item.get("auth-index")
-                            for item in entries[index].get("api-key-entries", [])}
-                for item in value["api-key-entries"]:
-                    auth_index = previous.get((item.get("api-key"), item.get("proxy-url")))
-                    if auth_index:
-                        item["auth-index"] = auth_index
+                value["keys"] = [{name: field for name, field in item.items() if name != "auth-index"}
+                                 for item in value.pop("api-key-entries")]
+                restore_auth_indexes([{**entries[index], **value}], [entries[index]])
             entries[index].update(value)
             self.send_json(200, {"status": "ok"})
-        elif route == ("PATCH", "/v0/management/auth-files/fields"):
+        elif self.command == "PUT" and parsed.path.removeprefix(CONFIG_API_KEYS + "/") in AI_PROVIDER_GROUPS:
+            kind = parsed.path.removeprefix(CONFIG_API_KEYS + "/")
+            try:
+                groups = json.loads(request_body)
+            except ValueError:
+                groups = None
+            if not complete_provider_groups(groups):
+                self.send_json(400, {"error": {"message": "dummy backend: expected the complete groups without auth_index"}})
+                return
+            with AI_PROVIDER_LOCK:
+                current = self.headers.get("If-Match") in (None, "*", strong_etag(AI_PROVIDER_GROUPS))
+                if current:
+                    restore_auth_indexes(groups, AI_PROVIDER_GROUPS[kind])
+                    AI_PROVIDER_GROUPS[kind] = groups
+                etag = strong_etag(AI_PROVIDER_GROUPS)
+            if current:
+                self.send_json(200, {"status": "ok"}, etag)
+            else:
+                self.send_json(412, {"error": {"message": "dummy backend: configuration changed"}}, etag)
+        elif route in {("PATCH", "/v0/management/auth-files/fields"), ("PATCH", "/v8/management/credentials/fields")}:
             body = json.loads(request_body or b"{}")
             item = next((item for item in AUTH_FILES if item["name"] == body.get("name")), None)
             if item is None:
@@ -2122,7 +2440,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             item.update({field: body[field] for field in ("note", "priority", "weight") if field in body})
             self.send_json(200, {"status": "ok"})
-        elif route == ("PATCH", "/v0/management/auth-files/status"):
+        elif route in {("PATCH", "/v0/management/auth-files/status"), ("PATCH", "/v8/management/credentials/status")}:
             body = json.loads(request_body or b"{}")
             item = next((item for item in AUTH_FILES if item["name"] == body.get("name")), None)
             if item is None:
@@ -2156,6 +2474,7 @@ class Handler(BaseHTTPRequestHandler):
                 row = {"in_models": False}
                 PRICES.append(row)
             row.update(body)
+            row["long_context"] = body.get("long_context")
             row["source"] = "custom"
             self.send_json(200, {"price": row})
         elif route == ("DELETE", f"{API_BASE}/prices"):
@@ -2167,17 +2486,26 @@ class Handler(BaseHTTPRequestHandler):
             if not row["in_models"]:
                 PRICES.remove(row)
             else:
-                row.update(REFERENCE_PRICES.get(model) or {
+                row.update({
                     "source": "none", "input_per_1m": 0, "output_per_1m": 0,
                     "cache_read_per_1m": None, "cache_write_per_1m": None,
+                    "image_input_per_1m": None, "image_cache_read_per_1m": None, "image_output_per_1m": None,
+                    "audio_input_per_1m": None, "audio_cache_read_per_1m": None, "audio_output_per_1m": None,
                     "long_context": None,
+                    **REFERENCE_PRICES.get(model, {}),
                 })
             self.send_json(200, {"deleted": model})
-        elif route == ("POST", f"{API_BASE}/keys/reset"):
+        elif route in {("POST", f"{API_BASE}/keys/reset"), ("POST", f"{API_BASE}/plans/reset")}:
             body = json.loads(request_body or b"{}")
             targets = [key for key in KEYS if not key.get("deleted_at") and key["plan_id"]
                        and (body.get("mode") == "global" or key["scope"] in body.get("scopes", []))]
-            counts = {"keys": 0, "windows": 0}
+            pools = {plan["id"] for plan in PLANS if plan.get("shared_quota") and (
+                body.get("mode") == "global" or plan["id"] == body.get("id") or
+                any(key["plan_id"] == plan["id"] for key in targets))}
+            targets = [key for key in KEYS if key in targets or key["plan_id"] in pools]
+            counts = {"keys": 0, "windows": 0, "pools": len(pools)}
+            for pool in pools:
+                counts["windows"] += len(SHARED_QUOTA_CYCLES.pop(pool, {}))
             for key in targets:
                 count = len(QUOTA_CYCLES.get(key["scope"], {}))
                 counts["keys"] += bool(count)
@@ -2202,12 +2530,13 @@ class Handler(BaseHTTPRequestHandler):
             ]
             SYNCED_CREDENTIAL_REFS.clear()
             balances = {item["auth_index"]: item["balance"] for item in CONFIG_CREDENTIALS.values() if item["balance"] is not None}
-            notes = {item.get("config_ref", ref): item.get("note", "") for ref, item in CONFIG_CREDENTIALS.items()}
+            notes = {item["config_ref"]: item["note"] for item in CONFIG_CREDENTIALS.values()}
             CONFIG_CREDENTIALS.clear()
             for item in body.get("credentials", []):
-                ref = item["ref"]
+                # A loaded entry is named by the runtime ID the host assigned to its auth index.
+                ref = runtime_credential_ref(item["auth_index"]) if item["auth_index"] else item["config_ref"]
                 SYNCED_CREDENTIAL_REFS.add(ref)
-                CONFIG_CREDENTIALS[ref] = {**item, "balance": balances.get(item["auth_index"]), "note": notes.get(item.get("config_ref", ref), "")}
+                CONFIG_CREDENTIALS[ref] = {**item, "ref": ref, "balance": balances.get(item["auth_index"]), "note": notes.get(item["config_ref"], "")}
                 name = {"display_name": item["key_preview"]} if item["key_preview"] else {
                     "display_name": "No API key configured", "display_name_message": {"message_key": "backend.no_api_key_configured"}}
                 CREDENTIALS.append({
@@ -2221,6 +2550,16 @@ class Handler(BaseHTTPRequestHandler):
                     "unavailable": False,
                 })
             self.send_json(200, {"credentials": CREDENTIALS})
+        elif route == ("POST", f"{API_BASE}/credentials/test-model"):
+            body = json.loads(request_body or b"{}")
+            model = body.get("model", "").strip()
+            if model:
+                CREDENTIAL_TEST_MODELS[body["auth_index"]] = model
+            else:
+                CREDENTIAL_TEST_MODELS.pop(body["auth_index"], None)
+            self.send_json(200, {})
+        elif route == ("POST", f"{API_BASE}/credentials/test"):
+            self.send_json(*test_credential(json.loads(request_body or b"{}").get("auth_index", "")))
         elif route == ("POST", f"{API_BASE}/ai-providers/note"):
             body = json.loads(request_body or b"{}")
             item = CONFIG_CREDENTIALS.get(body.get("ref"))
@@ -2289,10 +2628,21 @@ class Handler(BaseHTTPRequestHandler):
             if stored is None:
                 self.send_json(404, {"error": {"message": "dummy backend: plan not found"}})
                 return
-            stored.update({key: body[key] for key in ("name", "currency", "windows") if key in body})
+            old = json.loads(json.dumps(stored))
+            stored.update({key: body[key] for key in ("name", "currency", "windows", "shared_quota") if key in body})
             for index, window in enumerate(stored["windows"]):
                 window.setdefault("id", str(time.time_ns()) + "-" + str(index))
             stored["windows"].sort(key=lambda window: window["period_seconds"])
+            reset = {window["id"] for window in old.get("windows", []) if
+                     bool(old.get("shared_quota")) != bool(stored.get("shared_quota")) or
+                     not any(item["id"] == window["id"] and
+                             item["period_seconds"] == window["period_seconds"] and
+                             item.get("cycle_anchor_at") == window.get("cycle_anchor_at")
+                             for item in stored["windows"])}
+            for cycles in [SHARED_QUOTA_CYCLES.get(plan_id, {})] + [
+                    QUOTA_CYCLES.get(key["scope"], {}) for key in KEYS if key["plan_id"] == plan_id]:
+                for window_id in reset:
+                    cycles.pop(window_id, None)
             if "scopes" in body:
                 scopes = set(body["scopes"])
                 for key in KEYS:
@@ -2325,6 +2675,7 @@ class Handler(BaseHTTPRequestHandler):
         elif route == ("DELETE", f"{API_BASE}/plans"):
             plan_id = parse_qs(parsed.query).get("id", [""])[0]
             PLANS[:] = [plan for plan in PLANS if plan["id"] != plan_id]
+            SHARED_QUOTA_CYCLES.pop(plan_id, None)
             for key in KEYS:
                 if key["plan_id"] == plan_id:
                     key["plan_id"] = ""
@@ -2361,7 +2712,7 @@ def main():
         "--host",
         choices=("standalone", "cpamc", "cpamp"),
         default="standalone",
-        help="Wrap the plugin UI in a lightweight CPAMC or CPAMP host shell.",
+        help="Wrap the plugin UI in a lightweight CPAMC or CPAMP host shell; like CPAMP, the latter serves no v8 routes.",
     )
     parser.add_argument(
         "--theme",

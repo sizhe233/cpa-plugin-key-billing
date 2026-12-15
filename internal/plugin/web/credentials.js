@@ -81,10 +81,7 @@ function compareCredentials(a, b) {
 function sameCredentialProvider(a, b) { return a.source === b.source && a.provider === b.provider; }
 
 function clearCredentialScope(account) {
-  const role = account ? "account" : "admin";
-  const key = authQuotaStorageKey(role);
-  if (key) { try { sessionStorage.removeItem(key); } catch (_) {} }
-  credentialScope[role] = "";
+  credentialScope[account ? "account" : "admin"] = "";
   resetAuthQuotaMemory(account);
 }
 
@@ -92,17 +89,12 @@ async function activateCredentialScope(account, credential) {
   const generation = sessionGeneration;
   const role = account ? "account" : "admin";
   resetAuthQuotaMemory(account);
-  if (!account) resetAIBalanceBatch();
   credentialScope[role] = "";
   try {
     const scope = (await sha256Hex(role + "|" + credential)).slice(0, 32);
     if (generation !== sessionGeneration) throw new StaleRequestError();
     credentialScope[role] = scope;
-  } catch (_) {
-    if (generation !== sessionGeneration) throw new StaleRequestError();
-    return;
-  }
-  restoreAuthQuotaCache(account);
+  } catch (_) { if (generation !== sessionGeneration) throw new StaleRequestError(); }
 }
 
 const PROVIDER_LABELS = {
@@ -151,55 +143,4 @@ function credentialUsageSummary({ requests, failed, input_tokens: inputTokens, o
     successRate: requests ? ((succeeded / requests) * 100).toFixed(digits) + "%" : "—",
     totalTokens: inputTokens + outputTokens
   };
-}
-
-function credentialMetricHeaders() { return ["ui.in_flight_requests", "ui.historical_usage"].map((key) => m(key)); }
-
-function credentialMetric(name, label, value) {
-  return el(
-    "td",
-    { class: "credential-" + name + "-cell" },
-    el(
-      "div",
-      { class: "credential-metric" },
-      el("span", { class: "credential-metric-label", text: label }),
-      el("span", { class: "credential-metric-value" }, value)
-    )
-  );
-}
-
-function renderCredentialMetrics({ usage, in_flight: inFlight }, breakdown) {
-  return [credentialMetric("inflight", m("ui.in_flight_requests"), int(inFlight)), renderCredentialUsage(usage, breakdown)];
-}
-
-function renderCredentialUsage(usage, breakdown) {
-  const summary = usage && credentialUsageSummary(usage);
-  const requests = [summary ? tokens(summary.succeeded, 2) : "—"];
-  if (summary?.failed > 0) {
-    requests.push(DISPLAY_SLASH, el("span", { class: "credential-request-failed", text: tokens(summary.failed, 2) }));
-  }
-  const metrics = [
-    ["arrow-left-right", m("ui.successful_failed_requests"), requests],
-    ["square-text", m("ui.auth_total_tokens"), summary ? tokens(summary.totalTokens) : "—"],
-    ["circle-check", m("ui.success_rate"), summary ? summary.successRate : "—"],
-    ["circle-dollar-sign", m("ui.cost"), usage ? usageMoney(usage.cost_usd, usage.charged_in, 2) : "—"]
-  ];
-  return el(
-    "td",
-    { class: "credential-usage-cell", ...hoverTooltipProps(breakdown, breakdown && summary?.requests > 0) },
-    el("span", { class: "credential-metric-label", text: m("ui.historical_usage") }),
-    el(
-      "div",
-      { class: "credential-usage" },
-      metrics.map(([icon, label, value]) =>
-        el(
-          "span",
-          { class: "credential-usage-item" },
-          actionIcon(icon),
-          el("span", { class: "visually-hidden" }, label, ": "),
-          el("span", {}, value)
-        )
-      )
-    )
-  );
 }

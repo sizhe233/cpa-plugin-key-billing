@@ -1,5 +1,4 @@
-// Upstreams whose API keys can read their own account balance. A key's base URL must name one of
-// these hosts exactly, so a key is only ever sent to the upstream that issued it.
+// A key goes only to the host that issued it: its base URL must match one of these exactly.
 const AI_BALANCE_UPSTREAMS = [
   {
     hosts: ["api.deepseek.com"],
@@ -16,7 +15,7 @@ const AI_BALANCE_UPSTREAMS = [
   {
     hosts: ["openrouter.ai"],
     async read(call) {
-      // The key's own spending limit is optional detail; the account credits are the balance.
+      // The key limit is optional; the account credits are the balance.
       const [credits, key] = await Promise.all([
         call("/api/v1/credits"),
         call("/api/v1/key").catch((error) => {
@@ -53,21 +52,6 @@ const AI_BALANCE_UPSTREAMS = [
           amount,
           depleted: amount <= 0,
           parts: [["ui.balance_cash_value", data.cash_balance], ["ui.balance_voucher_value", data.voucher_balance]]
-        }
-      ];
-    }
-  },
-  {
-    hosts: ["api.siliconflow.cn", "api.siliconflow.com"],
-    async read(call, host) {
-      const data = requireObject((await call("/v1/user/info")).data, m("ui.balance"));
-      const amount = balanceAmount(data.totalBalance);
-      return [
-        {
-          currency: host.endsWith(".cn") ? "CNY" : "USD",
-          amount,
-          depleted: amount <= 0,
-          parts: [["ui.balance_topped_up_value", data.chargeBalance], ["ui.balance_granted_value", data.balance]]
         }
       ];
     }
@@ -136,7 +120,8 @@ async function upstreamBalanceJSON(provider, url) {
     url,
     header: { Authorization: "Bearer $TOKEN$", Accept: "application/json" }
   };
-  const result = await api("POST", "/v0/management/api-call", request, { timeoutMS: AI_BALANCE_TIMEOUT_MS });
+  const path = await managementPath("requests/api-call", "api-call");
+  const result = await api("POST", path, request, { timeoutMS: AI_BALANCE_TIMEOUT_MS });
   if (!(result.status_code >= 200 && result.status_code < 300)) {
     throw new UIError(m("ui.upstream_returned_http_value", { v0: result.status_code }));
   }
@@ -191,47 +176,50 @@ function querySelectedAIBalances(providers) {
       const error = owner.aiBalanceErrors.get(provider.auth_index);
       if (error) throw new UIError(error);
     },
-    { groupBy: (provider) => provider.auth_index, concurrency: AI_BALANCE_BATCH_CONCURRENCY }
+    { groupBy: (provider) => provider.auth_index, concurrency: AI_BALANCE_BATCH_CONCURRENCY, success: m("ui.balances_updated") }
   );
 }
 
-function resetAIBalanceBatch() {
-  const bulk = $("ai-provider-query-balances");
-  bulk.dataset.loading = "false";
-  setLabeledActionIcon(bulk, "refresh", m("ui.query_balance"));
+function aiBalanceAction() {
+  const batch = adminUIState.aiBalanceBatch;
+  return {
+    label: batch ? m("ui.querying_value_value", { v0: batch.done, v1: batch.total }) : m("ui.query_balance"),
+    icon: "wallet",
+    loading: !!batch,
+    disabled: !!batch || aiSelection.running || aiProviderStatusSaving || !filteredAIProviders(false).some(aiBalanceUpstream),
+    run: () => guard(queryFilteredAIBalances)
+  };
 }
 
 async function queryFilteredAIBalances() {
   const owner = adminUIState;
-  const bulk = $("ai-provider-query-balances");
-  // A key listed twice shares one auth index, and so one query.
+  // A key listed twice shares one auth index, so it is queried once.
   const providers = [
     ...new Map(
       filteredAIProviders(false).filter((provider) => aiBalanceUpstream(provider) && !owner.aiBalanceLoading.has(provider.auth_index))
         .map((provider) => [provider.auth_index, provider])
     ).values()
   ];
-  if (!providers.length || bulk.dataset.loading === "true") return;
-  bulk.dataset.loading = "true";
-  const progress = el("span", { text: m("ui.querying_0_value", { v0: providers.length }) });
-  bulk.removeAttribute("aria-label");
-  bulk.replaceChildren(actionIcon("refresh"), progress);
+  if (!providers.length || owner.aiBalanceBatch) return;
+  const batch = (owner.aiBalanceBatch = { done: 0, total: providers.length });
   renderAIProviders(false);
-  let next = 0, completed = 0;
+  let next = 0;
   try {
     const worker = async () => {
       while (next < providers.length && owner === adminUIState) {
         await loadAIBalance(providers[next++]);
-        setText(progress, m("ui.querying_value_value", { v0: ++completed, v1: providers.length }));
+        batch.done++;
+        if (owner === adminUIState)
+          updateCredentialBatchProgress("ai-providers-body", m("ui.querying_value_value", { v0: batch.done, v1: batch.total }));
       }
     };
     await settleLoads(Array.from({ length: Math.min(AI_BALANCE_BATCH_CONCURRENCY, providers.length) }, worker));
   } finally {
-    if (owner === adminUIState) {
-      resetAIBalanceBatch();
-      renderAIProviders(false);
-    }
+    owner.aiBalanceBatch = null;
+    if (owner === adminUIState) renderAIProviders(false);
   }
+  if (owner === adminUIState && !providers.some((provider) => owner.aiBalanceErrors.has(provider.auth_index)))
+    notify(m("ui.balances_updated"));
 }
 
 function renderAIBalanceRow(balance, fetchedAt) {

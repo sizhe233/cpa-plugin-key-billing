@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,7 +60,6 @@ func billUsage(t *testing.T, app *App, uncached, cacheRead, cacheWrite, output, 
 		Model:        flowModel,
 		Alias:        flowModel,
 		APIKey:       testAPIKey,
-		Generate:     true,
 		RequestedAt:  app.store.Now(),
 		Detail: UsageDetail{
 			InputTokens:         uncached + cacheRead + cacheWrite,
@@ -71,17 +72,21 @@ func billUsage(t *testing.T, app *App, uncached, cacheRead, cacheWrite, output, 
 	})
 }
 
-func requestEventCost(t *testing.T, app *App) (float64, int64) {
-	t.Helper()
+func requestEventCostForEntries(entries []billing.RequestEventRow) (float64, int64) {
 	var cost float64
 	var requests int64
-	for _, entry := range requestEventEntries(t, app) {
+	for _, entry := range entries {
 		if entry.Scope == flowScope() && (!entry.Failed || entry.AccountingQuality != "") {
 			cost += entry.Cost.Total
 			requests++
 		}
 	}
 	return cost, requests
+}
+
+func requestEventCost(t *testing.T, app *App) (float64, int64) {
+	t.Helper()
+	return requestEventCostForEntries(requestEventEntries(t, app))
 }
 
 func assertCostClose(t *testing.T, got, want float64) {
@@ -99,8 +104,8 @@ func TestUsageHandleBillsWithoutResponseOrCompletionHooks(t *testing.T) {
 	if requests != 1 {
 		t.Fatalf("Requests = %d, want 1", requests)
 	}
-	if entry := requestEventEntries(t, app)[0]; entry.RequestOrigin != (billing.RequestOrigin{}) || entry.Stream != nil {
-		t.Fatalf("missing host metadata was reconstructed: %+v", entry)
+	if entry := requestEventEntries(t, app)[0]; entry.RequestOrigin != (billing.RequestOrigin{}) {
+		t.Fatalf("missing request origin was reconstructed: %+v", entry)
 	}
 }
 
@@ -115,14 +120,13 @@ func TestUsageHandleUsesClientKeyModelAliasAndCredential(t *testing.T) {
 		}
 		return json.RawMessage(`{"auth":{"name":"codex-team.json","path":"/auths/codex-team.json"}}`), nil
 	})
-	stream := true
 	// The host reports the caller's own key for an auth file without an email.
 	publishUsageRecord(t, app, UsageRecord{
-		TraceID: "metadata-trace", Stream: &stream,
+		TraceID: "metadata-trace", Stream: true,
 		Provider: "codex", ExecutorType: "CodexExecutor", Model: flowModel, Alias: "route/gpt-5.5",
 		ResponseModel: "gpt-5.6-luna", APIKey: testAPIKey, AuthIndex: "auth-7", AuthType: "oauth",
-		Source: testAPIKey, ReasoningEffort: "high", ServiceTier: "priority", ResponseServiceTier: "default",
-		Generate: true, RequestedAt: app.store.Now(), Latency: 1500 * time.Millisecond, TTFT: 250 * time.Millisecond,
+		Source: testAPIKey, ReasoningEffort: "high", ServiceTier: "auto", EffectiveServiceTier: "priority", ResponseServiceTier: "default",
+		RequestedAt: app.store.Now(), Latency: 1500 * time.Millisecond, TTFT: 250 * time.Millisecond,
 		Detail: UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
 	})
 
@@ -132,10 +136,10 @@ func TestUsageHandleUsesClientKeyModelAliasAndCredential(t *testing.T) {
 	}
 	entry := entries[0]
 	if entry.AuthIndex != "auth-7" || entry.ExecutorType != "CodexExecutor" ||
-		entry.ReasoningEffort != "high" || entry.ServiceTier != "priority" ||
+		entry.ReasoningEffort != "high" || entry.ServiceTier != "auto" || *entry.EffectiveServiceTier != "priority" ||
 		entry.ResponseServiceTier != "default" || entry.ResponseModel != "gpt-5.6-luna" ||
 		entry.UpstreamModel != flowModel || entry.BillingModel != "route/gpt-5.5" || entry.Failed ||
-		entry.Source != "codex · codex-team" || entry.AccountingQuality != billing.TokenAccountingComplete ||
+		entry.Credential != "codex · codex-team" || entry.AccountingQuality != billing.TokenAccountingComplete ||
 		entry.LatencyMS != 1500 || entry.TTFTMS != 250 ||
 		entry.Endpoint != "/v1/responses" || entry.Transport != "http" || entry.Stream == nil || !*entry.Stream {
 		t.Fatalf("entry = %+v", entry)
@@ -153,7 +157,7 @@ func TestUsageHandleReportsZeroUsageFailureAndBillsReportedFailureUsage(t *testi
 	publishUsageRecord(t, app, UsageRecord{
 		Provider: "codex", Model: flowModel, Alias: flowModel, APIKey: testAPIKey,
 		AuthIndex: "auth-failed", AuthType: "oauth", Source: "billing@example.com",
-		Generate: true, Failed: true, Failure: UsageFailure{
+		Failed: true, Failure: UsageFailure{
 			StatusCode: 502,
 			Body:       `{"error":{"message":"service overloaded","type":"service_unavailable_error"}}`,
 		},
@@ -167,14 +171,14 @@ func TestUsageHandleReportsZeroUsageFailureAndBillsReportedFailureUsage(t *testi
 	}
 	requestError := errors.Entries[0]
 	if requestError.Label != "Alice" || requestError.Provider != "codex" ||
-		requestError.Source != "codex · billing@example.com" || requestError.StatusCode != 502 ||
+		requestError.Credential != "codex · billing@example.com" || requestError.StatusCode != 502 ||
 		requestError.ErrorType != "service_unavailable_error" {
 		t.Fatalf("request error = %+v", requestError)
 	}
 
 	publishUsageRecord(t, app, UsageRecord{
 		Provider: "openai", Model: flowModel, Alias: flowModel, APIKey: testAPIKey,
-		Generate: true, Failed: true, RequestedAt: app.store.Now(),
+		Failed: true, RequestedAt: app.store.Now(),
 		Detail: UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
 	})
 	if cost, requests := requestEventCost(t, app); cost <= 0 || requests != 1 {
@@ -209,26 +213,25 @@ func TestUsageHandleBillsTheSuccessfulRetryAttemptOnce(t *testing.T) {
 	if _, err := app.HandleMethod(MethodRequestInterceptBefore, mustMarshal(t, req)); err != nil {
 		t.Fatal(err)
 	}
-	stream := true
 	publishUsageRecord(t, app, UsageRecord{
-		TraceID: req.TraceID, Stream: &stream,
+		TraceID: req.TraceID, Stream: true,
 		Provider: "codex", Model: flowModel, Alias: flowModel, APIKey: testAPIKey,
 		AuthIndex: "auth-failed", AuthType: "oauth", Source: "failed@example.com",
-		Generate: true, Failed: true,
+		Failed: true,
 	})
 	publishUsageRecord(t, app, UsageRecord{
-		TraceID: req.TraceID, Stream: &stream,
+		TraceID: req.TraceID, Stream: true,
 		Provider: "codex", Model: flowModel, Alias: flowModel, APIKey: testAPIKey,
 		AuthIndex: "auth-success", AuthType: "oauth", Source: "success@example.com",
-		Generate: true, RequestedAt: app.store.Now(),
-		Detail: UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
+		RequestedAt: app.store.Now(),
+		Detail:      UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
 	})
 
 	if cost, requests := requestEventCost(t, app); cost <= 0 || requests != 1 {
 		t.Fatalf("cost = %v, requests = %d", cost, requests)
 	}
 	if entries := requestEventEntries(t, app); len(entries) != 2 || entries[0].AuthIndex != "auth-success" ||
-		entries[0].Source != "codex · success@example.com" {
+		entries[0].Credential != "codex · success@example.com" {
 		t.Fatalf("entries = %+v", entries)
 	}
 	for _, entry := range requestEventEntries(t, app) {
@@ -238,25 +241,165 @@ func TestUsageHandleBillsTheSuccessfulRetryAttemptOnce(t *testing.T) {
 	}
 }
 
-func TestUsageHandleBillsNonGeneratingRequest(t *testing.T) {
-	app := newAppWithPrice(t, true)
-	publishUsageRecord(t, app, UsageRecord{
-		Provider: "codex", ExecutorType: "CodexWebsocketsExecutor",
-		Model: flowModel, Alias: flowModel, APIKey: testAPIKey, Generate: false,
-		Stream: new(bool), TTFT: 12 * time.Millisecond, Latency: 12 * time.Millisecond,
-		Detail: UsageDetail{InputTokens: 1000, CacheReadTokens: 400, TotalTokens: 1000},
-	})
-	cost, requests := requestEventCost(t, app)
-	assertCostClose(t, cost, 0.0006+0.00004)
-	if requests != 1 {
-		t.Fatalf("requests = %d, want 1", requests)
+func TestUsageHandleBillsARedeliveredExecutionOnce(t *testing.T) {
+	var db *sqlite.DB
+	statePath := filepath.Join(t.TempDir(), "state.db")
+	app := newApp(billing.NewStore(func(path string) (billing.Repository, error) {
+		var err error
+		db, err = sqlite.Open(path, quotaHeaderReport)
+		return db, err
+	}, nil))
+	t.Cleanup(app.Shutdown)
+	if _, err := app.HandleMethod(MethodPluginRegister, mustMarshal(t, LifecycleRequest{
+		ConfigYAML: []byte("enabled: true\nstate_file: \"" + statePath + "\"\n"),
+	})); err != nil {
+		t.Fatalf("plugin.register error = %v", err)
 	}
-	entries := requestEventEntries(t, app)
-	if len(entries) != 1 || entries[0].Cost.CacheReadTokens != 400 || entries[0].Cost.BilledOutputTokens != 0 {
-		t.Fatalf("entries = %+v", entries)
+	cacheRead, cacheWrite := 0.1, 1.25
+	if _, err := app.store.UpsertPrice(billing.CustomPrice{
+		ModelID: flowModel, PriceRates: billing.PriceRates{InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: &cacheRead, CacheWritePer1M: &cacheWrite},
+	}); err != nil {
+		t.Fatalf("UpsertPrice error = %v", err)
 	}
-	if entry := entries[0]; entry.RequestOrigin != (billing.RequestOrigin{}) || entry.Stream == nil || *entry.Stream || entry.TTFTMS != 12 {
-		t.Fatalf("invented request metadata or changed host timing: %+v", entry)
+	if _, err := app.store.SyncKeys([]string{testAPIKey}, false); err != nil {
+		t.Fatalf("SyncKeys error = %v", err)
+	}
+	if _, err := app.store.CreatePlanWithBindings(billing.Plan{
+		ID: "p", Name: "Plan", Windows: []billing.QuotaWindow{{Name: "额度", Amount: 1, TokenLimit: 20000, RequestLimit: 10, PeriodSeconds: 86400}},
+	}, []string{flowScope()}); err != nil {
+		t.Fatalf("CreatePlanWithBindings error = %v", err)
+	}
+	admit(t, app, "openai", "/v1/chat/completions")
+
+	assertQuota := func(wantAmount float64, wantTokens, wantRequests int64) {
+		t.Helper()
+		key, ok := app.store.KeyViewForScope(flowScope())
+		if !ok || len(key.Windows) != 1 || len(key.Windows[0].Dimensions) != 3 {
+			t.Fatalf("key quota = %+v, ok = %v", key, ok)
+		}
+		for _, dim := range key.Windows[0].Dimensions {
+			switch dim.Metric {
+			case billing.QuotaAmount:
+				used, err := dim.Used.Float64()
+				if err != nil {
+					t.Fatalf("amount used = %q: %v", dim.Used, err)
+				}
+				assertCostClose(t, used, wantAmount)
+			case billing.QuotaTokens:
+				if used, err := dim.Used.Int64(); err != nil || used != wantTokens {
+					t.Fatalf("tokens used = %q, err = %v, want %d", dim.Used, err, wantTokens)
+				}
+			case billing.QuotaRequests:
+				if used, err := dim.Used.Int64(); err != nil || used != wantRequests {
+					t.Fatalf("requests used = %q, err = %v, want %d", dim.Used, err, wantRequests)
+				}
+			}
+		}
+	}
+	success := UsageRecord{
+		RequestID: "execution-1", TraceID: "shared-trace", SelectionID: json.RawMessage(`"` + testSelectionID + `"`),
+		Provider: "codex", Model: flowModel, Alias: flowModel, APIKey: testAPIKey, RequestedAt: app.store.Now(),
+		Detail: UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
+	}
+	failedRedelivery := success
+	failedRedelivery.Failed = true
+	failedRedelivery.Failure = UsageFailure{StatusCode: 502, Body: "redelivered failure"}
+
+	failedExec := failedRedelivery
+	failedExec.RequestID = "execution-failed"
+	succeededAfterFailure := failedExec
+	succeededAfterFailure.Failed = false
+	succeededAfterFailure.Failure = UsageFailure{}
+
+	secondExec := success
+	secondExec.RequestID = "execution-2"
+	withoutID := success
+	withoutID.RequestID = ""
+	otherScope := success
+	otherScope.APIKey = "sk-test-other-scope-0002"
+
+	for i, step := range []struct {
+		name          string
+		records       []UsageRecord
+		cost          float64
+		flowReqs      int64
+		events        int
+		errors        int
+		tokens        int64
+		quotaRequests int64
+	}{
+		{
+			name: "success redeliveries", records: []UsageRecord{success, success, failedRedelivery},
+			cost: 0.002, flowReqs: 1, events: 1, errors: 0, tokens: 1500, quotaRequests: 1,
+		},
+		{
+			name: "failed redeliveries", records: []UsageRecord{failedExec, failedExec, succeededAfterFailure},
+			cost: 0.004, flowReqs: 2, events: 2, errors: 1, tokens: 3000, quotaRequests: 1,
+		},
+		{
+			name: "new and empty request id", records: []UsageRecord{secondExec, withoutID, withoutID},
+			cost: 0.01, flowReqs: 5, events: 5, errors: 1, tokens: 7500, quotaRequests: 4,
+		},
+		{
+			name: "other caller scope", records: []UsageRecord{otherScope},
+			cost: 0.01, flowReqs: 5, events: 6, errors: 1, tokens: 7500, quotaRequests: 4,
+		},
+	} {
+		for _, rec := range step.records {
+			publishUsageRecord(t, app, rec)
+		}
+		entries := requestEventEntries(t, app)
+		if len(entries) != step.events {
+			t.Fatalf("%s: entries = %d, want %d", step.name, len(entries), step.events)
+		}
+		if i == 0 && (entries[0].Execution == nil || entries[0].Execution.SelectionID != testSelectionID) {
+			t.Fatalf("%s: entries = %+v", step.name, entries)
+		}
+		cost, reqs := requestEventCostForEntries(entries)
+		assertCostClose(t, cost, step.cost)
+		if reqs != step.flowReqs {
+			t.Fatalf("%s: flow requests = %d, want %d", step.name, reqs, step.flowReqs)
+		}
+		if errs, err := app.store.RequestErrors(billing.RequestErrorQuery{}); err != nil || len(errs.Entries) != step.errors {
+			t.Fatalf("%s: request errors = %d, err = %v, want %d", step.name, len(errs.Entries), err, step.errors)
+		}
+		assertQuota(step.cost, step.tokens, step.quotaRequests)
+	}
+
+	// A storage lookup failure returns a non-sensitive error without recording events, errors, or quota.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, failed := range []bool{false, true} {
+		probe := success
+		probe.RequestID = "execution-lookup-error"
+		probe.AuthType, probe.AuthID, probe.Source = "apikey", "dummy-auth-secret", "sk-upstream-secret-0001"
+		probe.Failed = failed
+		if failed {
+			probe.Failure = UsageFailure{StatusCode: 502, Body: "dummy-failure-secret"}
+		}
+		raw, err := app.HandleMethod(MethodUsageHandle, mustMarshal(t, probe))
+		if err == nil || raw != nil {
+			t.Fatalf("failed=%v: HandleMethod = (%s, %v), want lookup error", failed, raw, err)
+		}
+		for _, secret := range []string{testAPIKey, flowScope(), probe.RequestID, probe.AuthID, probe.Source, "dummy-failure-secret", statePath} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("lookup error leaked %q: %v", secret, err)
+			}
+		}
+	}
+	assertQuota(0.01, 7500, 4)
+
+	reopened, err := sqlite.Open(statePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if events, err := reopened.RequestEvents(billing.RequestEventQuery{}, time.Time{}); err != nil || len(events.Entries) != 6 {
+		t.Fatalf("persisted events = %d, err = %v, want 6", len(events.Entries), err)
+	}
+	if errs, err := reopened.RequestErrors(billing.RequestErrorQuery{}, time.Time{}); err != nil || len(errs.Entries) != 1 {
+		t.Fatalf("persisted errors = %d, err = %v, want 1", len(errs.Entries), err)
 	}
 }
 
@@ -266,13 +409,12 @@ func TestUsageHandleRecordsUnscopedUsageWithoutCreatingKey(t *testing.T) {
 	publishUsageRecord(t, app, UsageRecord{
 		Provider: "codex", ExecutorType: "CodexWebsocketsExecutor",
 		Model: flowModel, Alias: flowModel, AuthIndex: "unscoped-auth",
-		AuthType: "oauth", Source: "upstream@example.com", Generate: true,
-		RequestedAt: now.Add(-time.Minute),
-		Detail:      UsageDetail{InputTokens: 1000, TotalTokens: 1000},
+		AuthType: "oauth", Source: "upstream@example.com", RequestedAt: now.Add(-time.Minute),
+		Detail: UsageDetail{InputTokens: 1000, TotalTokens: 1000},
 	})
 
 	entries := requestEventEntries(t, app)
-	if len(entries) != 1 || entries[0].Scope != "" || entries[0].Source != "codex · upstream@example.com" {
+	if len(entries) != 1 || entries[0].Scope != "" || entries[0].Credential != "codex · upstream@example.com" {
 		t.Fatalf("entries = %+v", entries)
 	}
 	if keys := app.store.KeyViews(); len(keys) != 0 {
@@ -290,7 +432,7 @@ func TestUsageHandleDoesNotGuessAmbiguousUnknownAccounting(t *testing.T) {
 	app := newAppWithPrice(t, true)
 	publishUsageRecord(t, app, UsageRecord{
 		Provider: "future-provider", Model: flowModel, Alias: flowModel, APIKey: testAPIKey,
-		Generate: true, Detail: UsageDetail{InputTokens: 100, OutputTokens: 20, ReasoningTokens: 5},
+		Detail: UsageDetail{InputTokens: 100, OutputTokens: 20, ReasoningTokens: 5},
 	})
 	cost, requests := requestEventCost(t, app)
 	if requests != 1 {
@@ -310,13 +452,13 @@ func TestUsageHandlePersistsBillWithoutPlaintextKeys(t *testing.T) {
 	}, flowScope(), "/v1/messages?key=dummy-secret")
 	publishUsageRecord(t, app, UsageRecord{
 		RequestID: "privacy-execution", TraceID: "privacy-trace",
-		SessionID: "session-1", ParentSessionID: "session-parent", AccessProvider: "config-inline", IsNativeKey: new(bool),
-		AuthID: "dummy-auth-secret", BaseURL: "https://dummy:secret@upstream.invalid/dummy-token?key=dummy-query#dummy-fragment", Stream: new(bool),
+		SessionID: "session-1", ParentSessionID: "session-parent", AccessProvider: "config-inline",
+		AuthID: "dummy-auth-secret", BaseURL: "https://dummy:secret@upstream.invalid/dummy-token?key=dummy-query#dummy-fragment",
 		Provider: "openai-compatible-deepseek", ExecutorType: "OpenAICompatExecutor",
 		Model: flowModel, Alias: flowModel, APIKey: testAPIKey,
 		AuthIndex: "auth-3", AuthType: "apikey", Source: "sk-upstream-key-0001",
-		Generate: true, RequestedAt: app.store.Now(),
-		Detail: UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
+		RequestedAt: app.store.Now(),
+		Detail:      UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
 	})
 	response := app.listRequestEvents(ManagementRequest{}, viewAccess{APIKey: true, Scope: flowScope(), Tracked: true})
 	if bytes.Contains(response.Body, []byte("upstream.invalid")) || bytes.Contains(response.Body, []byte("credential_ref")) {
@@ -340,7 +482,7 @@ func TestUsageHandlePersistsBillWithoutPlaintextKeys(t *testing.T) {
 	if errRequests != nil || len(requests.Entries) != 1 || requests.Entries[0].Cost.Total <= 0 {
 		t.Fatalf("persisted request events = %+v, err = %v", requests.Entries, errRequests)
 	}
-	if entry := requests.Entries[0]; entry.Account != "sk-ups…0001" || entry.Source != "deepseek · sk-ups…0001" ||
+	if entry := requests.Entries[0]; entry.Account != "sk-ups…0001" || entry.Credential != "deepseek · sk-ups…0001" ||
 		entry.RequestOrigin != (billing.RequestOrigin{Endpoint: "/v1/messages", Transport: "http", UserAgent: "dummy-client/1.0", XForwardedFor: "192.0.2.10"}) ||
 		entry.Stream == nil || *entry.Stream {
 		t.Fatalf("persisted event identity = %+v", entry)
